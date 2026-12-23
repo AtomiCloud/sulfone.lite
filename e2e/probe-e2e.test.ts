@@ -137,6 +137,43 @@ describe('cyanprint probe — healthy full matrix (AC1)', () => {
   );
 });
 
+describe('--controls sweep-only', () => {
+  test(
+    'every healthy mode reaches the verdicts of the full matrix and reports a trusted end sweep',
+    async () => {
+      const features = await featuresFile('feat-sweep', ['tests', 'coverage', 'lint', 'ci']);
+      const probe = ['probe', repoOf('probe-fixture-gated'), '--probes', GATED, '--features', features, '--json'];
+      const report = join(workRoot, 'one-by-one.json');
+
+      const reference = await cli([...probe, '--controls', 'sweep-only', '--report', report]);
+      expect(reference.exitCode).toBe(0);
+      for (const healthy of ['safe', 'fast']) {
+        const run = await cli([...probe, '--controls', 'sweep-only', '--healthy', healthy, '--compare', report]);
+
+        expect(run.exitCode).toBe(0);
+        const payload = JSON.parse(run.stdout) as ProbePayload & { controls: unknown; comparison: unknown };
+        expect(payload.counts).toEqual({ proven: 4, caught: 5, missed: 0, invalid: 0, broken: 0 });
+        expect(payload.controls).toMatchObject({
+          mode: 'sweep-only',
+          ledger: 'trusted',
+          healthy: { mode: healthy },
+          endSweep: { ran: true, failures: [] },
+        });
+        expect(payload.comparison).toEqual({ with: report, differences: [] });
+      }
+      for (const [flag, message] of [
+        ['--controls', '--controls must be one of full, hash-sweep, sweep-only'],
+        ['--healthy', '--healthy must be one of one-by-one, safe, fast'],
+      ]) {
+        const unknown = await cli([...probe, flag as string, 'none']);
+        expect(unknown.exitCode).toBe(1);
+        expect(unknown.stderr).toContain(message as string);
+      }
+    },
+    T,
+  );
+});
+
 describe('the five false-green modes surface `missed` (AC1)', () => {
   const gatedRef = 'cyanprint/probe-fixture-gated';
   const modes: Array<{

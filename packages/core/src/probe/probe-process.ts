@@ -69,6 +69,8 @@ export async function runProbeInSubprocess(args: {
   probeName: string;
   sandboxPath: string;
   timeoutMs: number;
+  /** Puts something in front of the runner that replaces itself with it. */
+  wrap?: (argv: string[]) => string[];
 }): Promise<ProbeProcessResult> {
   const payload = JSON.stringify({
     source: args.source,
@@ -77,7 +79,8 @@ export async function runProbeInSubprocess(args: {
     sandboxPath: args.sandboxPath,
     timeoutMs: args.timeoutMs,
   });
-  const proc = Bun.spawn(runnerSpawnArgs(payload), {
+  const runner = runnerSpawnArgs(payload);
+  const proc = Bun.spawn(args.wrap?.(runner) ?? runner, {
     stdin: 'ignore',
     stdout: 'ignore',
     stderr: 'pipe',

@@ -10,6 +10,19 @@
 export const PROBE_CONTROLS_MODES = ['full', 'hash-sweep', 'sweep-only'] as const;
 export type ProbeControlsMode = (typeof PROBE_CONTROLS_MODES)[number];
 
+/**
+ * How the healthy probes run in `sweep-only`, where all of them run twice: next to the
+ * mutations, and again after the last one (the end sweep).
+ *
+ * - `one-by-one` (default) — both times one after the other, in one sandbox. The reference.
+ * - `safe` — the first time side by side, every feature in its own sandbox; the end sweep
+ *   as in `one-by-one`.
+ * - `fast` — both times side by side, every feature in its own fresh sandbox. No feature
+ *   ever meets what another one left in the repo, so `one-by-one` must still run regularly.
+ */
+export const HEALTHY_MODES = ['one-by-one', 'safe', 'fast'] as const;
+export type HealthyMode = (typeof HEALTHY_MODES)[number];
+
 /** What the `hash-sweep` guard concluded about one mutation's sandbox. */
 export type ProbeHashGuard = {
   runIndex: number;
@@ -40,6 +53,15 @@ export type ProbeControlsRecord = {
   ledger: 'trusted' | 'untrusted';
   untrustedReason?: string;
   hashGuards: ProbeHashGuard[];
+  /** Present when another healthy mode than `one-by-one` was asked for. */
+  healthy?: {
+    /** The mode that ran. */
+    mode: HealthyMode;
+    /** Why it is `one-by-one` all the same. */
+    because?: string;
+    /** Why probes running side by side shared the machine's `/tmp`; absent when they did not. */
+    sharedTmp?: string;
+  };
   endSweep?: ProbeEndSweep;
 };
 

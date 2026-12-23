@@ -6,13 +6,13 @@ import {
   checkProbeManifestDrift,
   declaredFeatureSetForRepo,
   exists,
+  HEALTHY_MODES,
   loadManifest,
   PROBE_CONTROLS_MODES,
   PROBE_MANIFEST_FILE,
   runProbeMatrix,
   summarizeProbeReport,
   writeProbeManifest,
-  type ProbeControlsMode,
   type ProbeControlsRecord,
   type ProbeExecutionOptions,
   type ProbeSelectionInput,
@@ -20,6 +20,7 @@ import {
 } from '@cyanprint/core';
 import { parseFlags, flagBool, flagString, parseParallel } from '../args';
 import { failure, kv, printJson, printSection, success } from '../ui';
+import { compareProbeOutcomes, printProbeDifferences, readProbeReport, type ProbeOutcomes } from './probe-compare';
 
 /**
  * `cyanprint probe` (FR12/FR13): prove feature promises against an ALREADY
@@ -97,7 +98,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
     throw new Error('explicit-source mode needs BOTH --probes <dir> and --features <file>');
   }
 
-  const controlsMode = parseControlsMode(flagString(flags, 'controls'));
+  const controlsMode = parseChoice('controls', PROBE_CONTROLS_MODES, flagString(flags, 'controls')) ?? 'full';
   let probeSources: ProbeSourcesInput;
   let features: ProbeFeatureIdentity[];
   if (probesFlag && featuresFlag) {
@@ -117,12 +118,20 @@ export async function probeCommand(argv: string[]): Promise<void> {
     throw new Error('probe needs a probe source: --template <dir>, or --probes <dir> with --features <file>');
   }
 
+  // Read before the run: a typo must not cost a whole matrix, and --report may overwrite the file.
+  const compareFile = flagString(flags, 'compare');
+  const earlier = compareFile ? await readProbeReport(compareFile) : undefined;
+  const comparison = (current: ProbeOutcomes) =>
+    compareFile && earlier ? { with: compareFile, differences: compareProbeOutcomes(earlier, current) } : undefined;
+
   if (features.length === 0) {
     // A valid no-op run (no composed template declares features) still honours
     // BOTH output surfaces: --report must produce the run report file at parity
     // with --json — automation may request the artifact regardless of whether
     // anything was probed. Build the empty payload once and route it through the
     // same write/emit path as a real matrix run.
+    const nothing = { controls: { mode: controlsMode, ledger: 'trusted' as const }, report: emptyReport() };
+    const compared = comparison(nothing);
     const emptyPayload = {
       mode: 'matrix' as const,
       repo: repoPath,
@@ -131,9 +140,9 @@ export async function probeCommand(argv: string[]): Promise<void> {
           ? { mode: probeSources.mode, template: probeSources.templateDir }
           : { mode: probeSources.mode, dir: probeSources.dir },
       counts: emptyCounts(),
-      controls: { mode: controlsMode, ledger: 'trusted' as const },
-      report: emptyReport(),
+      ...nothing,
       note: 'no declared features to probe',
+      ...(compared ? { comparison: compared } : {}),
     };
     const reportPath = flagString(flags, 'report');
     if (reportPath) {
@@ -144,6 +153,10 @@ export async function probeCommand(argv: string[]): Promise<void> {
     } else {
       console.log(success(`nothing to probe: no composed template declares features for ${repo}`));
     }
+    if (compared && compared.differences.length > 0) {
+      printProbeDifferences(compared.with, compared.differences);
+      process.exitCode = 1;
+    }
     return;
   }
 
@@ -153,6 +166,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
     timeoutMs: parseTimeoutSeconds(flagString(flags, 'timeout')),
     keepSandboxes: flagBool(flags, 'keep-sandbox'),
     controls: controlsMode,
+    healthy: parseChoice('healthy', HEALTHY_MODES, flagString(flags, 'healthy')),
   };
 
   const result = await runProbeMatrix({ repoPath, probeSources, features, selection, options });
@@ -173,8 +187,10 @@ export async function probeCommand(argv: string[]): Promise<void> {
       runIndex: run.runIndex,
       kind: run.kind,
       ...(run.mutation ? { mutation: run.mutation } : {}),
+      ...(run.feature ? { feature: run.feature } : {}),
       sandboxPath: run.sandboxPath as string,
     }));
+  const compared = comparison(result);
   const payload = {
     mode,
     repo: repoPath,
@@ -185,6 +201,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
     counts,
     controls: controlsPayload(result.controls),
     report: result.report,
+    ...(compared ? { comparison: compared } : {}),
     ...(options.keepSandboxes ? { snapshotPath: result.snapshotPath, sandboxes } : {}),
   };
 
@@ -192,7 +209,14 @@ export async function probeCommand(argv: string[]): Promise<void> {
   if (reportPath) {
     await writeFile(reportPath, JSON.stringify(payload, null, 2), 'utf8');
   }
-  const failed = counts.missed > 0 || counts.broken > 0 || result.controls.ledger === 'untrusted';
+  const failed =
+    counts.missed > 0 ||
+    counts.broken > 0 ||
+    result.controls.ledger === 'untrusted' ||
+    (compared !== undefined && compared.differences.length > 0);
+  if (compared) {
+    printProbeDifferences(compared.with, compared.differences);
+  }
   if (json) {
     printJson(payload);
   } else {
@@ -218,7 +242,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
           kv(
             sandbox.mutation
               ? `run ${sandbox.runIndex} (${sandbox.mutation.feature}/${sandbox.mutation.probe})`
-              : `run ${sandbox.runIndex} (${sandbox.kind})`,
+              : `run ${sandbox.runIndex} (${sandbox.kind}${sandbox.feature ? ` ${sandbox.feature}` : ''})`,
             sandbox.sandboxPath,
           ),
         ),
@@ -354,15 +378,12 @@ function emptyReport(): ProbeRunReport {
   return { contractVersion: PROBE_CONTRACT_VERSION, features: [] };
 }
 
-function parseControlsMode(value: string | undefined): ProbeControlsMode {
-  if (value === undefined) {
-    return 'full';
+function parseChoice<T extends string>(flag: string, choices: readonly T[], value: string | undefined): T | undefined {
+  const choice = choices.find(candidate => candidate === value);
+  if (value !== undefined && !choice) {
+    throw new Error(`--${flag} must be one of ${choices.join(', ')}, got "${value}"`);
   }
-  const mode = PROBE_CONTROLS_MODES.find(candidate => candidate === value);
-  if (!mode) {
-    throw new Error(`--controls must be one of ${PROBE_CONTROLS_MODES.join(', ')}, got "${value}"`);
-  }
-  return mode;
+  return choice;
 }
 
 /** The report's `controls` block: the hash guards summarised, everything else verbatim. */
@@ -395,6 +416,13 @@ function controlsRows(controls: ProbeControlsRecord): string[] {
         guard => `  ${kv(`${guard.mutation.feature}/${guard.mutation.probe}`, `${guard.tree}: ${guard.difference}`)}`,
       ),
     );
+  }
+  if (controls.healthy) {
+    const { mode, because, sharedTmp } = controls.healthy;
+    rows.push(kv('healthy probes', because ? `${mode} — ${because}` : mode));
+    if (sharedTmp) {
+      rows.push(kv('/tmp', `shared by probes running side by side — ${sharedTmp}`));
+    }
   }
   if (controls.endSweep) {
     const { ran, skipped, failures } = controls.endSweep;

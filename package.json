@@ -49,6 +49,7 @@
     "test": "bun run unit && bun run integration",
     "test:all": "bun run test && bun run e2e",
     "sdk:types:emit": "bun run scripts/ci/emit-sdk-types.ts",
+    "test:private-tmp": "bun test ./packages/core/src/probe/healthy-pass.test.ts -t 'as root'",
     "unit": "bun test apps/web packages/contracts packages/registry-client scripts/ci",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "web:dev": "bun run --filter @cyanprint/web dev",
