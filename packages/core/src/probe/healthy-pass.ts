@@ -187,7 +187,11 @@ export async function runHealthySweep(
       });
     }
     // Red in a used tree: the leftovers' doing, or the machine's? A pristine tree tells them apart.
-    if (!untouched && (result.outcome === 'inapplicable' || (await passesAlone(group, planned, ctx)))) {
+    // A start pass that was already red stays red: only a green can be overturned.
+    if (untouched || group.results.get(key)?.outcome !== 'passed') {
+      return;
+    }
+    if (result.outcome === 'inapplicable' || (await passesAlone(group, planned, ctx))) {
       overturned.set(key, {
         outcome: result.outcome,
         reason: `green in a fresh sandbox, but not after the features before it ran in the same tree: ${

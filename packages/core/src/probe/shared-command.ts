@@ -19,8 +19,8 @@ import {
  *
  * - it is the FIRST command of a healthy probe, never of a mutation or a control;
  * - both sandboxes hold the same tree — same starting tree id, and not one path
- *   touched since the sandbox was made ready — and both probes the same environment
- *   and time limit;
+ *   touched since the sandbox was made ready — and both probes the same environment;
+ * - the run would also have fit in what is left of the reusing probe's time limit;
  * - the run that is reused exited 0, was not cut short, and left no process behind;
  * - it did not work outside the sandbox in a way the engine can see: no container or
  *   daemon command, no output naming a path it just created elsewhere;
@@ -57,6 +57,7 @@ export type ReusedCommand = { command: string; ranIn: string };
 type SharedResult = {
   ranIn: string;
   sandbox: string;
+  durationMs: number;
   stdout: string;
   stderr: string;
   left: Leftovers;
@@ -110,18 +111,19 @@ export function shareFirstCommand(
 
       // The environment too: a probe may have changed `process.env` before this command.
       const environment = Object.entries(process.env).sort();
-      const key = sha256(JSON.stringify([tree, command, opts ?? {}, timeoutMs, environment]));
+      const key = sha256(JSON.stringify([tree, command, opts ?? {}, environment]));
+      const probeMsSoFar = performance.now();
       if (await claim(access.dir, key)) {
         return record(key, access, sandbox, { command, run: () => repo.exec(command, opts), leftNow });
       }
       let known = await outcomeOf(access.dir, key);
       while (known === 'running') {
-        // Same time limit, begun earlier: if that run ends in time, so does this wait.
         await Bun.sleep(POLL_MS);
         known = await outcomeOf(access.dir, key);
       }
       const reproducible = known === 'unshareable' ? undefined : onlyAdds(start.applied, known.left);
-      if (known === 'unshareable' || !reproducible) {
+      // Its own run would have had to fit in what this probe's time limit still leaves.
+      if (known === 'unshareable' || !reproducible || probeMsSoFar + known.durationMs >= timeoutMs) {
         return repo.exec(command, opts);
       }
       await applyLeftovers(sandbox, reproducible, start.store.blobs);
@@ -140,6 +142,7 @@ async function record(
 ): Promise<ProbeExecResult> {
   const startedAt = Date.now();
   const result = await work.run();
+  const durationMs = Date.now() - startedAt;
   let shared: SharedResult | undefined;
   if (
     result.exitCode === 0 &&
@@ -148,7 +151,7 @@ async function record(
     !(await namesNewOutsidePath(`${result.stdout}\n${result.stderr}`, sandbox, startedAt))
   ) {
     const left = await work.leftNow().catch(() => undefined);
-    shared = left && { ranIn: access.probe, sandbox, stdout: result.stdout, stderr: result.stderr, left };
+    shared = left && { ranIn: access.probe, sandbox, durationMs, stdout: result.stdout, stderr: result.stderr, left };
   }
   await publish(access.dir, key, shared ?? null);
   return result;

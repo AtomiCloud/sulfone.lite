@@ -163,6 +163,52 @@ describe('healthy probes run in parallel, feature by feature', () => {
     expect(run.endSweep?.sequentialFrom).toBeUndefined();
   }, 60_000);
 
+  test('a red start is never replaced by "inapplicable" in the sweep', async () => {
+    const inapplicable =
+      "const e = new Error('n/a'); Object.defineProperty(e, 'cyanprintProbeInapplicable', { value: true }); throw e;";
+    const run = await sweep({
+      a: { gate: 'touch marker' },
+      b: { baseline: `if ((await repo.glob('marker')).length > 0) { ${inapplicable} } throw new Error('red');` },
+    });
+
+    expect(run.verdicts.slice(2, 4)).toEqual(['broken', 'broken']);
+  }, 60_000);
+
+  test.each([
+    [
+      'content copied over a symlinked directory',
+      { pre: 'mkdir target && echo x > target/f && ln -s target d' },
+      'rm d && mkdir d && cp target/f d/f',
+      'test -L d || test ! -e d/f',
+    ],
+    [
+      'a directory mode',
+      { pre: 'mkdir d && chmod 700 d' },
+      'chmod 700 d',
+      'test "$(ls -ld d | cut -c1-10)" != drwx------',
+    ],
+    [
+      'a file only announced to git',
+      { pre: 'true' },
+      'test -e x || touch x; git add -N x',
+      'test -z "$(git diff --cached --ita-invisible-in-index --name-only)"',
+    ],
+  ])(
+    '%s left behind reaches the features after it',
+    async (_label, setup, leave, need) => {
+      const announced = leave.includes('add -N');
+      const run = await sweep({
+        a: { setup: `setup: { pre: [${JSON.stringify(setup.pre)}] },`, gate: leave },
+        b: { gate: announced ? 'touch x && git add x' : need },
+        c: { gate: need },
+      });
+
+      expect(run.controls.ledger).toBe('untrusted');
+      expect(run.endSweep?.failures.map(failure => failure.feature)).toContain('local/tpl#c');
+    },
+    60_000,
+  );
+
   test('a feature that puts a file back does not cost the parallel sweep', async () => {
     const run = await sweep({
       a: { gate: 'echo healthy again > c.txt' },
@@ -269,6 +315,15 @@ describe('shareCommands: identical first commands run once per pass', () => {
     },
     60_000,
   );
+
+  test('a result is not reused when running it would have exceeded the time limit', async () => {
+    const gate = 'sleep 1.8';
+    const slow = `await Bun.sleep(1300); ${runGate(gate, 'r.exitCode !== 0')}`;
+    const run = await sweep({ a: { gate }, b: { baseline: slow } }, { ...SHARE, timeoutMs: 2_800 });
+
+    expect(run.verdicts[2]).toBe('broken');
+    expect(run.reused).toEqual([]);
+  }, 60_000);
 
   test('neither a changed tree nor a changed environment counts as the same start', async () => {
     const changedTree = `await repo.write('new', 'x'); ${runGate('sleep 0.3', 'r.exitCode !== 0')}`;

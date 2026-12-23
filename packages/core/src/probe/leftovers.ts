@@ -1,4 +1,4 @@
-import { constants } from 'node:fs';
+import { constants, type Stats } from 'node:fs';
 import {
   chmod,
   copyFile,
@@ -140,15 +140,15 @@ export async function captureLeftovers(args: {
       throw new UncapturableLeftoversError(`${path} is a socket, pipe or device`);
     }
     if (stat.kind === 'directory') {
-      if ((await modeInSnapshot(store, path, 'directory')) !== stat.mode) {
-        add({ path, kind: 'directory', mode: stat.mode });
-      }
+      // Not compared with the snapshot: a fork need not give a directory the snapshot's mode.
+      add({ path, kind: 'directory', mode: stat.mode });
       continue;
     }
     if (stat.kind === 'symlink') {
       const target = await readlink(join(root, path));
       refuseSandboxPath(root, path, Buffer.from(target));
-      if ((await readlink(join(store.snapshotPath, path)).catch(() => undefined)) !== target) {
+      const original = await findInSnapshot(store, path);
+      if (!original?.stat.isSymbolicLink() || (await readlink(original.absolute)) !== target) {
         add({ path, kind: 'symlink', target });
       }
       continue;
@@ -174,7 +174,7 @@ export async function captureLeftovers(args: {
     }
     const applied = appliedByPath.get(path);
     // An applied path the snapshot never had, deleted again, is back to the start: no leftover.
-    if (!applied || applied.kind === 'removed' || (await pathExists(join(store.snapshotPath, path)))) {
+    if (!applied || applied.kind === 'removed' || (await findInSnapshot(store, path))) {
       add({ path, kind: 'removed' });
     }
   }
@@ -257,39 +257,53 @@ async function identifyFile(
   mode: number,
   store: LeftoverStore,
 ): Promise<{ hash: string; inSnapshot: boolean }> {
-  const sameMode = (await modeInSnapshot(store, path, 'file')) === mode;
+  const original = await findInSnapshot(store, path);
+  const comparable = original?.stat.isFile() === true && (original.stat.mode & 0o7777) === mode;
   if (path === GIT_INDEX) {
     // Any git command may rewrite the index only to refresh its cached timestamps: compare what it lists.
     const listed = await stagedEntries(root);
     if (listed !== undefined) {
-      return { hash: sha256(listed), inSnapshot: sameMode && (await stagedEntries(store.snapshotPath)) === listed };
+      return { hash: sha256(listed), inSnapshot: comparable && (await stagedEntries(store.snapshotPath)) === listed };
     }
   }
-  const inSnapshot =
-    sameMode &&
-    (await readFile(join(store.snapshotPath, path)).then(
-      original => Buffer.compare(original, content) === 0,
-      () => false,
-    ));
+  const inSnapshot = comparable && Buffer.compare(await readFile(original.absolute), content) === 0;
   return { hash: sha256(content), inSnapshot };
 }
 
-function stagedEntries(repo: string): Promise<string | undefined> {
-  return gitTextOrUndefined(repo, ['ls-files', '--stage', '-v', '-z']);
+/** Everything the index says — entries, their flags (intent-to-add, …), undo data — without its cached file stats. */
+async function stagedEntries(repo: string): Promise<string | undefined> {
+  const entries = await gitTextOrUndefined(repo, ['ls-files', '--stage', '-v', '--debug', '-z']);
+  const undo = await gitTextOrUndefined(repo, ['ls-files', '--resolve-undo', '-z']);
+  if (entries === undefined || undo === undefined) {
+    return undefined;
+  }
+  const withoutStats = entries.replace(
+    /\0 {2}ctime: \d+:\d+\n {2}mtime: \d+:\d+\n {2}dev: \d+\tino: \d+\n {2}uid: \d+\tgid: \d+\n {2}size: \d+\tflags: /g,
+    '\0',
+  );
+  return JSON.stringify([withoutStats, undo]);
 }
 
-async function modeInSnapshot(
+/**
+ * The snapshot's own entry at `path`. Never through a symlink: with `d -> target` in the
+ * snapshot, `target/f` is there but `d/f` is not.
+ */
+async function findInSnapshot(
   store: LeftoverStore,
   path: string,
-  kind: 'file' | 'directory',
-): Promise<number | undefined> {
-  const stat = await lstat(join(store.snapshotPath, path)).catch(() => undefined);
-  return stat && (kind === 'file' ? stat.isFile() : stat.isDirectory()) ? stat.mode & 0o7777 : undefined;
-}
-
-/** `lstat`, so a dangling symlink still counts as present. */
-async function pathExists(path: string): Promise<boolean> {
-  return (await lstat(path).catch(() => undefined)) !== undefined;
+): Promise<{ absolute: string; stat: Stats } | undefined> {
+  const segments = path.split('/');
+  for (let depth = 1; depth <= segments.length; depth += 1) {
+    const absolute = join(store.snapshotPath, ...segments.slice(0, depth));
+    const stat = await lstat(absolute).catch(() => undefined);
+    if (depth === segments.length) {
+      return stat && { absolute, stat };
+    }
+    if (!stat?.isDirectory()) {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 /** A file naming its own sandbox means something else in any other one. */
