@@ -1,3 +1,16 @@
+## [4.12.0](https://github.com/AtomiCloud/sulfone.lite/compare/v4.11.0...v4.12.0) (2026-12-23)
+
+
+### ✨ Features ✨
+
+* **probe:** report what every probe cost and what its proof rests on ([8aef7c0](https://github.com/AtomiCloud/sulfone.lite/commit/8aef7c015b9caf62a915a79ca75c6e7329702dff))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **probe:** cost details can never fail a run ([f41c930](https://github.com/AtomiCloud/sulfone.lite/commit/f41c930475c99192fe97ec3e1d6a451b5bad8c18))
+* **probe:** say when runsAlone does not hold, tighten a test ([4af72e2](https://github.com/AtomiCloud/sulfone.lite/commit/4af72e2707e663ccbbbe8e60974ed1b75bb76635))
+
 ## [4.11.0](https://github.com/AtomiCloud/sulfone.lite/compare/v4.10.2...v4.11.0) (2026-12-23)
 
 
