@@ -1,3 +1,26 @@
+## [4.11.0](https://github.com/AtomiCloud/sulfone.lite/compare/v4.10.2...v4.11.0) (2026-12-23)
+
+
+### ✨ Features ✨
+
+* add the hash-sweep and sweep-only probe control modes ([5bc16d1](https://github.com/AtomiCloud/sulfone.lite/commit/5bc16d1dbb8b7656d65b88998a8b359d0a321691))
+* **probe:** run healthy probes side by side ([02e8e91](https://github.com/AtomiCloud/sulfone.lite/commit/02e8e91a9af83ad2638818e16696e1822ebf8ea9))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **probe:** a check that stops applying fails the end sweep ([7057902](https://github.com/AtomiCloud/sulfone.lite/commit/70579029d64fc39ca1e3720885466a3518d03dd7))
+* **probe:** close small gaps around stopped runs and options ([2613862](https://github.com/AtomiCloud/sulfone.lite/commit/26138624be0c2d86016b67eacef6f1d8e84ade5a))
+* **probe:** keep checks apart in --compare, leave no stale report ([62d60f0](https://github.com/AtomiCloud/sulfone.lite/commit/62d60f0aa6f3226d87400cbb79ce77e5357c8caf))
+* **probe:** keep the sandbox folder names of the old engine ([9d846a8](https://github.com/AtomiCloud/sulfone.lite/commit/9d846a8799ab33d80bb318e470463250804d1e27))
+* **probe:** only a recorded first outcome can be lost ([260e00c](https://github.com/AtomiCloud/sulfone.lite/commit/260e00c4ce470e7c8713557e415df5b8b7975a93))
+
+
+### 🧪 Tests 🧪
+
+* **probe:** add leftover groups and extended attributes ([b31a114](https://github.com/AtomiCloud/sulfone.lite/commit/b31a1142350baeaa182f6a35a43e3c858e060150))
+* **probe:** allow for the order in which a sandbox is copied ([6b6261b](https://github.com/AtomiCloud/sulfone.lite/commit/6b6261b38ee60d7607adaa2138929cd4fceec3d0))
+
 ## [4.10.2](https://github.com/AtomiCloud/sulfone.lite/compare/v4.10.1...v4.10.2) (2026-10-30)
 
 
