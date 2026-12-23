@@ -151,7 +151,17 @@ describe('--controls sweep-only', () => {
         const run = await cli([...probe, '--controls', 'sweep-only', '--healthy', healthy, '--compare', report]);
 
         expect(run.exitCode).toBe(0);
-        const payload = JSON.parse(run.stdout) as ProbePayload & { controls: unknown; comparison: unknown };
+        const payload = JSON.parse(run.stdout) as ProbePayload & {
+          controls: unknown;
+          comparison: unknown;
+          details: {
+            environment: { pathSha256: string };
+            probes: Array<{
+              code: { sha256: string };
+              runs: Array<{ role: string; commands: string[]; footprint: { cpuSeconds: number } }>;
+            }>;
+          };
+        };
         expect(payload.counts).toEqual({ proven: 4, caught: 5, missed: 0, invalid: 0, broken: 0 });
         expect(payload.controls).toMatchObject({
           mode: 'sweep-only',
@@ -160,6 +170,18 @@ describe('--controls sweep-only', () => {
           endSweep: { ran: true, failures: [] },
         });
         expect(payload.comparison).toEqual({ with: report, differences: [] });
+        const { environment, probes } = payload.details;
+        expect(environment.pathSha256).toMatch(/^[0-9a-f]{64}$/);
+        expect(probes).toHaveLength(9);
+        for (const probe of probes) {
+          expect(probe.code.sha256).toMatch(/^[0-9a-f]{64}$/);
+          expect(probe.runs.map(({ role }) => role)).toEqual(
+            probe.runs.length === 2 ? ['baseline', 'sweep'] : ['mutation'],
+          );
+          expect(probe.runs.every(({ commands, footprint }) => commands.length > 0 && footprint.cpuSeconds > 0)).toBe(
+            true,
+          );
+        }
       }
       for (const [flag, message] of [
         ['--controls', '--controls must be one of full, hash-sweep, sweep-only'],

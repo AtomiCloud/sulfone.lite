@@ -20,6 +20,7 @@ import {
 } from '@cyanprint/core';
 import { parseFlags, flagBool, flagString, parseParallel } from '../args';
 import { failure, kv, printJson, printSection, success } from '../ui';
+import { VERSION } from '../version';
 import { compareProbeOutcomes, printProbeDifferences, readProbeReport, type ProbeOutcomes } from './probe-compare';
 import { startReport } from './probe-report-file';
 
@@ -205,6 +206,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
     counts,
     controls: controlsPayload(result.controls),
     report: result.report,
+    details: { engine: VERSION, ...result.details },
     ...(compared ? { comparison: compared } : {}),
     ...(options.keepSandboxes ? { snapshotPath: result.snapshotPath, sandboxes } : {}),
   };
