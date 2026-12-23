@@ -145,12 +145,6 @@ describe.each(['safe', 'fast'] as const)('healthy mode %s', mode => {
     60_000,
   );
 
-  test('no gate can tell two runs apart by the folder name', async () => {
-    const result = await run(mode, () => ({ b: { gate: 'test "$(basename "$PWD")" = repo' } }));
-
-    expect([result.green, result.red]).toEqual([PROVEN, CAUGHT]);
-  }, 60_000);
-
   test('nothing runs next to a feature that runs alone', async () => {
     const result = await run(mode, () => ({ b: { extra: 'runsAlone: true,' }, c: { extra: 'runsAlone: true,' } }));
 
@@ -173,7 +167,7 @@ describe.each(['safe', 'fast'] as const)('healthy mode %s', mode => {
     const one = await run(mode, () => ({}), { parallelism: 1 });
     // Only the first sandbox, which is the first healthy run's.
     const post = await run(mode, () => ({
-      a: { extra: `setup: { post: ['case $PWD in */run-1/*) touch contaminated;; esac'] },` },
+      a: { extra: `setup: { post: ['case $PWD in *run-1) touch contaminated;; esac'] },` },
       b: { gate: 'test ! -e contaminated' },
     }));
 

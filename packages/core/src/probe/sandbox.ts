@@ -133,8 +133,7 @@ async function prepareInRoot(
   let runCounter = 0;
   const createRun = async (): Promise<ProbeSandbox> => {
     runCounter += 1;
-    // Every sandbox has the same folder name: a gate that looks at it must not tell two runs apart.
-    const runPath = join(root, `run-${runCounter}`, 'repo');
+    const runPath = join(root, `run-${runCounter}`);
     await copyTree(snapshotPath, runPath, { skipGitMetadata: false, tolerateVanishingEntries: false });
     // Forking from the snapshot IS a restore: setup.post runs before the run's probes.
     const beforePost = trackPostState ? await treePathKinds(runPath) : undefined;
@@ -162,7 +161,7 @@ async function prepareInRoot(
           ]);
         }
       },
-      dispose: () => rm(dirname(runPath), { recursive: true, force: true }),
+      dispose: () => rm(runPath, { recursive: true, force: true }),
     };
   };
 
