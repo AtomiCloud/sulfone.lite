@@ -91,6 +91,11 @@ function sameFeature(left: ProbeFeatureIdentity, right: ProbeFeatureIdentity): b
   return left.template === right.template && left.name === right.name;
 }
 
+/** `owner/name#feature`, the form reports and messages use. */
+export function featureLabel(feature: ProbeFeatureIdentity): string {
+  return `${feature.template}#${feature.name}`;
+}
+
 /** Stable identity key for one probe's verdict: (source template, feature, probe). */
 export function probeKey(feature: ProbeFeatureIdentity, probeName: string): string {
   return `${feature.template}\u0000${feature.name}\u0000${probeName}`;

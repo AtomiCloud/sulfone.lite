@@ -1,0 +1,299 @@
+import { constants } from 'node:fs';
+import {
+  chmod,
+  copyFile,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  readlink,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { assertRootSafeDelete, comparePaths, exists, sha256 } from '../util';
+import { gitTextOrUndefined } from './sandbox';
+
+/**
+ * What a healthy probe leaves behind in its sandbox, as data: captured from one
+ * sandbox, stored once by content, and applied to another. This is what lets the
+ * healthy probes of different features run in parallel without giving up what one
+ * shared sandbox proved — that a gate is still green in a tree the other gates have
+ * already run in (see `healthy-pass.ts`).
+ *
+ * "The same tree" means the same paths, kinds, modes and bytes. Timestamps are not
+ * part of it: every sandbox is a fresh copy, so they never matched between two runs.
+ */
+
+/** One path's stat, enough to know later that nobody touched it: a write always moves `ctime`. */
+type PathStat = { kind: 'file' | 'directory' | 'symlink' | 'other'; mode: number; stamp: string };
+export type TreeState = Map<string, PathStat>;
+
+/** How one path of a sandbox differs from the sealed snapshot the sandbox was forked from. */
+export type Leftover =
+  | { path: string; kind: 'file'; mode: number; hash: string; blob: string }
+  | { path: string; kind: 'symlink'; target: string }
+  | { path: string; kind: 'directory'; mode: number }
+  | { path: string; kind: 'removed' };
+
+/** Sorted by path, at most one entry per path. */
+export type Leftovers = Leftover[];
+
+export type LeftoverStore = {
+  /** The sealed snapshot. */
+  snapshotPath: string;
+  /** Directory the leftover file contents are kept in, by content hash. */
+  blobs: string;
+  /**
+   * False when `setup.post` ran in the sandboxes: a touched file is then reported even
+   * if it equals the snapshot, because the snapshot is not what the probes started from.
+   */
+  snapshotIsStart: boolean;
+};
+
+/** Leftovers too odd or too big to reproduce; the caller must keep using the real sandbox. */
+export class UncapturableLeftoversError extends Error {
+  constructor(reason: string) {
+    super(reason);
+    this.name = 'UncapturableLeftoversError';
+  }
+}
+
+const MAX_LEFTOVERS = 5_000;
+const MAX_LEFTOVER_BYTES = 64 * 1024 * 1024;
+const GIT_INDEX = '.git/index';
+
+export async function readTreeState(root: string): Promise<TreeState> {
+  const state: TreeState = new Map();
+  const walk = async (relativeDirectory: string): Promise<void> => {
+    const names = await readdir(relativeDirectory ? join(root, relativeDirectory) : root);
+    await Promise.all(
+      names.map(async name => {
+        const path = relativeDirectory ? `${relativeDirectory}/${name}` : name;
+        const stat = await lstat(join(root, path), { bigint: true });
+        const kind = stat.isDirectory()
+          ? 'directory'
+          : stat.isSymbolicLink()
+            ? 'symlink'
+            : stat.isFile()
+              ? 'file'
+              : 'other';
+        state.set(path, {
+          kind,
+          mode: Number(stat.mode & 0o7777n),
+          // A directory's own times move whenever an entry comes or goes; its entries are compared directly.
+          stamp: kind === 'directory' ? '' : `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
+        });
+        if (kind === 'directory') {
+          await walk(path);
+        }
+      }),
+    );
+  };
+  await walk('');
+  return state;
+}
+
+/**
+ * Describe `root` as a difference from the snapshot. `start` is the state recorded
+ * when the sandbox was ready and `applied` the leftovers it was given; a path whose
+ * stat did not move since then is exactly what it was, so only touched files are read.
+ */
+export async function captureLeftovers(args: {
+  root: string;
+  start: TreeState;
+  applied: Leftovers;
+  store: LeftoverStore;
+}): Promise<Leftovers> {
+  const { root, start, store } = args;
+  const appliedByPath = new Map(args.applied.map(entry => [entry.path, entry]));
+  const now = await readTreeState(root);
+  const leftovers: Leftovers = [];
+  let bytes = 0;
+  const add = (entry: Leftover): void => {
+    leftovers.push(entry);
+    if (leftovers.length > MAX_LEFTOVERS) {
+      throw new UncapturableLeftoversError(`more than ${MAX_LEFTOVERS} paths were left behind`);
+    }
+  };
+
+  for (const [path, stat] of now) {
+    const before = start.get(path);
+    if (before && before.kind === stat.kind && before.mode === stat.mode && before.stamp === stat.stamp) {
+      const entry = appliedByPath.get(path);
+      if (entry && entry.kind !== 'removed') {
+        add(entry);
+      }
+      continue;
+    }
+    if (stat.kind === 'other') {
+      throw new UncapturableLeftoversError(`${path} is a socket, pipe or device`);
+    }
+    if (stat.kind === 'directory') {
+      if ((await modeInSnapshot(store, path, 'directory')) !== stat.mode) {
+        add({ path, kind: 'directory', mode: stat.mode });
+      }
+      continue;
+    }
+    if (stat.kind === 'symlink') {
+      const target = await readlink(join(root, path));
+      refuseSandboxPath(root, path, Buffer.from(target));
+      if (
+        !store.snapshotIsStart ||
+        (await readlink(join(store.snapshotPath, path)).catch(() => undefined)) !== target
+      ) {
+        add({ path, kind: 'symlink', target });
+      }
+      continue;
+    }
+    const content = await readFile(join(root, path));
+    const { hash, inSnapshot } = await identifyFile(root, path, content, stat.mode, store);
+    if (inSnapshot) {
+      continue;
+    }
+    refuseSandboxPath(root, path, content);
+    bytes += content.byteLength;
+    if (bytes > MAX_LEFTOVER_BYTES) {
+      throw new UncapturableLeftoversError(`more than ${MAX_LEFTOVER_BYTES / 1024 / 1024} MB were left behind`);
+    }
+    const blob = sha256(content);
+    await storeBlob(store.blobs, blob, content);
+    add({ path, kind: 'file', mode: stat.mode, hash, blob });
+  }
+  for (const path of new Set([...start.keys(), ...appliedByPath.keys()])) {
+    if (now.has(path)) {
+      continue;
+    }
+    const applied = appliedByPath.get(path);
+    // An applied path the snapshot never had, deleted again, is back to the start: no leftover.
+    if (
+      !applied ||
+      applied.kind === 'removed' ||
+      !store.snapshotIsStart ||
+      (await pathExists(join(store.snapshotPath, path)))
+    ) {
+      add({ path, kind: 'removed' });
+    }
+  }
+  return leftovers.sort((left, right) => comparePaths(left.path, right.path));
+}
+
+/** Reproduce leftovers in a sandbox freshly forked from the snapshot. */
+export async function applyLeftovers(root: string, leftovers: Leftovers, blobs: string): Promise<void> {
+  for (const entry of leftovers) {
+    // Never through a symlink: two features' leftovers could otherwise combine into a write outside the sandbox.
+    await assertRootSafeDelete(root, entry.path);
+    const target = join(root, entry.path);
+    if (entry.kind === 'directory') {
+      if (!(await lstat(target).catch(() => undefined))?.isDirectory()) {
+        await rm(target, { force: true });
+        await mkdir(target, { recursive: true });
+      }
+      continue;
+    }
+    await rm(target, { recursive: true, force: true });
+    if (entry.kind === 'removed') {
+      continue;
+    }
+    await mkdir(dirname(target), { recursive: true });
+    if (entry.kind === 'symlink') {
+      await symlink(entry.target, target);
+    } else {
+      await copyFile(join(blobs, entry.blob), target, constants.COPYFILE_FICLONE);
+      await chmod(target, entry.mode);
+    }
+  }
+  // Last, deepest first: a read-only directory must not block its own contents.
+  for (const entry of leftovers.toReversed()) {
+    if (entry.kind === 'directory') {
+      await chmod(join(root, entry.path), entry.mode);
+    }
+  }
+}
+
+/** The tree after `later` ran in a tree that already held `earlier`: the last writer of a path wins. */
+export function composeLeftovers(earlier: Leftovers, later: Leftovers): Leftovers {
+  const byPath = new Map(earlier.map(entry => [entry.path, entry]));
+  for (const entry of later) {
+    byPath.set(entry.path, entry);
+    if (entry.kind !== 'directory') {
+      for (const path of byPath.keys()) {
+        if (path.startsWith(`${entry.path}/`) && byPath.get(path)?.kind !== 'removed') {
+          byPath.delete(path);
+        }
+      }
+    }
+  }
+  return [...byPath.values()].sort((left, right) => comparePaths(left.path, right.path));
+}
+
+/** Identity of a tree, given the shared snapshot: equal ids mean equal paths, kinds, modes and bytes. */
+export function treeId(leftovers: Leftovers): string {
+  return sha256(
+    JSON.stringify(leftovers.map(entry => (entry.kind === 'file' ? { ...entry, blob: undefined } : entry))),
+  );
+}
+
+/** Content identity of a file, and whether the snapshot holds the very same one. */
+async function identifyFile(
+  root: string,
+  path: string,
+  content: Uint8Array,
+  mode: number,
+  store: LeftoverStore,
+): Promise<{ hash: string; inSnapshot: boolean }> {
+  const sameMode = store.snapshotIsStart && (await modeInSnapshot(store, path, 'file')) === mode;
+  if (path === GIT_INDEX) {
+    // Any git command may rewrite the index only to refresh its cached timestamps: compare what it lists.
+    const listed = await stagedEntries(root);
+    if (listed !== undefined) {
+      return { hash: sha256(listed), inSnapshot: sameMode && (await stagedEntries(store.snapshotPath)) === listed };
+    }
+  }
+  const inSnapshot =
+    sameMode &&
+    (await readFile(join(store.snapshotPath, path)).then(
+      original => Buffer.compare(original, content) === 0,
+      () => false,
+    ));
+  return { hash: sha256(content), inSnapshot };
+}
+
+function stagedEntries(repo: string): Promise<string | undefined> {
+  return gitTextOrUndefined(repo, ['ls-files', '--stage', '-v', '-z']);
+}
+
+async function modeInSnapshot(
+  store: LeftoverStore,
+  path: string,
+  kind: 'file' | 'directory',
+): Promise<number | undefined> {
+  const stat = await lstat(join(store.snapshotPath, path)).catch(() => undefined);
+  return stat && (kind === 'file' ? stat.isFile() : stat.isDirectory()) ? stat.mode & 0o7777 : undefined;
+}
+
+/** `lstat`, so a dangling symlink still counts as present. */
+async function pathExists(path: string): Promise<boolean> {
+  return (await lstat(path).catch(() => undefined)) !== undefined;
+}
+
+/** A file naming its own sandbox means something else in any other one. */
+function refuseSandboxPath(root: string, path: string, content: Uint8Array): void {
+  if (Buffer.from(content.buffer, content.byteOffset, content.byteLength).includes(root)) {
+    throw new UncapturableLeftoversError(`${path} contains the absolute path of its sandbox`);
+  }
+}
+
+/** Atomic, so a concurrent reader never sees half a file; same name always means same bytes. */
+async function storeBlob(blobs: string, blob: string, content: Uint8Array): Promise<void> {
+  const target = join(blobs, blob);
+  if (await exists(target)) {
+    return;
+  }
+  await mkdir(blobs, { recursive: true });
+  const partial = join(blobs, `${blob}.${process.pid}.${crypto.randomUUID()}`);
+  await writeFile(partial, content);
+  await rename(partial, target);
+}

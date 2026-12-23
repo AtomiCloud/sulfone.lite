@@ -1,11 +1,11 @@
 import { availableParallelism } from 'node:os';
 import type { ProbeVerdict, ProbeVerdictReason } from '@cyanprint/contracts';
 import { markEngineRunDirRetained } from '@cyanprint/contracts/run-dir';
-import { mapWithConcurrency } from '../util';
-import { ProbeSetupError, prepareProbeSandboxSource } from './sandbox';
+import { ProbeSetupError, prepareProbeSandboxSource, type ProbeSandboxSource } from './sandbox';
 import { runProbeInSubprocess, type ProbeOutcome, type ProbeProcessResult } from './probe-process';
 import {
   buildProbeMatrix,
+  featureLabel,
   mergeProbeRunConfig,
   probeKey,
   type PlannedProbe,
@@ -17,10 +17,16 @@ import {
   settleEndSweep,
   type ProbeControlsMode,
   type ProbeControlsRecord,
-  type ProbeEndSweep,
   type ProbeHashGuard,
-  type ProbeSweepFailure,
 } from './controls';
+import {
+  groupByFeature,
+  runHealthyStart,
+  runHealthySweep,
+  type HealthyGroup,
+  type HealthyPassContext,
+} from './healthy-pass';
+import { runPool, type PoolTask } from './pool';
 import { captureTreeIntegrity, describeTreeIntegrityDifference, type TreeIntegrity } from './tree-integrity';
 
 /** Engine default per-probe timeout (FR10); per-probe `timeoutMs` overrides it. */
@@ -78,6 +84,8 @@ export type ProbeRunRecord = {
   runIndex: number;
   kind: 'baseline' | 'mutation' | 'sweep';
   mutation?: { feature: string; probe: string };
+  /** Whose healthy probes ran here, when each feature had a sandbox of its own. */
+  feature?: string;
   /** Present only when `keepSandboxes` retained the run's sandbox. */
   sandboxPath?: string;
   startedAt: number;
@@ -155,44 +163,81 @@ export async function executeProbeMatrix(args: {
   const reasons = new Map<string, ProbeVerdictReason>();
   const spans: ProbeExecutionSpan[] = [];
   const runRecords: ProbeRunRecord[] = [];
-  // `mapWithConcurrency` is `Promise.all`-backed: a rejecting worker settles the whole
-  // call immediately while sibling workers keep running in the background. Rethrowing
-  // straight out of the mapped callback would race the `finally` below — `source.dispose()`
-  // (which deletes the sandbox root) could run while other `executeRun`s are still using
-  // sandboxes under it. Instead, swallow per-run errors into `firstError` so every worker
-  // runs to completion (every run settles) before dispose, then surface the first error.
-  let firstError: unknown;
-  let failed = false;
   const baseline = createBaselineLedger();
-  try {
-    const parallelism = options.parallelism ?? Math.min(runs.length, availableParallelism());
-    await mapWithConcurrency(runs, parallelism, async (run, runIndex) => {
+  const runTask = (run: ProbeRunPlan, runIndex: number): PoolTask => ({
+    run: async () => {
       const startedAt = Date.now();
-      try {
-        const record = await executeRun({
-          source,
-          run,
-          runIndex,
-          defaultTimeoutMs,
-          verdicts,
-          reasons,
-          spans,
-          options,
-          controls,
-          baseline,
-        });
-        runRecords.push({ ...record, runIndex, kind: run.kind, startedAt, endedAt: Date.now() });
-      } catch (error) {
-        // `failed`, not `firstError`'s truthiness: a falsy throw (`throw 0`, `throw undefined`)
-        // is still a failure and must not be swallowed.
-        if (!failed) {
-          failed = true;
-          firstError = error;
-        }
+      const record = await executeRun({
+        source,
+        run,
+        runIndex,
+        defaultTimeoutMs,
+        verdicts,
+        reasons,
+        spans,
+        options,
+        controls,
+        baseline,
+      });
+      runRecords.push({ ...record, runIndex, kind: run.kind, startedAt, endedAt: Date.now() });
+    },
+  });
+  try {
+    if (controls.mode === 'full' || !runs.some(run => run.kind === 'mutation')) {
+      await runPool(runs.map(runTask), options.parallelism ?? availableParallelism());
+      if (controls.mode !== 'full') {
+        settleEndSweep(controls, { runIndex: runs.length, ran: false, skipped: NOTHING_TO_SWEEP, failures: [] });
       }
-    });
-    if (controls.mode !== 'full' && !failed) {
-      settleEndSweep(controls, await executeEndSweep({ source, runs, defaultTimeoutMs, spans, options, runRecords }));
+    } else {
+      // The end sweep vouches for the mutations, so the healthy probes need not share one
+      // sandbox to do it: they run feature by feature, in parallel (see `healthy-pass.ts`).
+      const parallelism = options.parallelism ?? availableParallelism();
+      const groups = groupByFeature(runs.flatMap(run => (run.kind === 'baseline' ? run.baselines : [])));
+      const healthy: HealthyPassContext = {
+        source,
+        runProbe: (planned, role, sandbox) =>
+          executeProbe(planned, role, {
+            runIndex: role === 'sweep' ? runs.length : 0,
+            sandbox,
+            defaultTimeoutMs,
+            spans,
+          }),
+        finish: async (sandbox, kind, feature, startedAt) => {
+          runRecords.push({
+            runIndex: kind === 'sweep' ? runs.length : 0,
+            kind,
+            feature,
+            ...(options.keepSandboxes ? { sandboxPath: sandbox.path } : {}),
+            startedAt,
+            endedAt: Date.now(),
+          });
+          if (!options.keepSandboxes) {
+            await sandbox.dispose();
+          }
+        },
+      };
+      await runPool(
+        [
+          ...groups.map(group => ({ run: () => runHealthyStart(group, healthy) })),
+          ...runs.flatMap((run, runIndex) => (run.kind === 'mutation' ? [runTask(run, runIndex)] : [])),
+        ],
+        parallelism,
+      );
+      if (groups.length === 0) {
+        settleEndSweep(controls, { runIndex: runs.length, ran: false, skipped: NOTHING_TO_SWEEP, failures: [] });
+      } else {
+        // Only now: a sweep that starts before the last mutation ended vouches for nothing.
+        const { overturned, ...sweep } = await runHealthySweep(groups, parallelism, healthy);
+        for (const [key, result] of overturned) {
+          for (const group of groups) {
+            if (group.results.has(key)) {
+              group.results.set(key, result);
+            }
+          }
+        }
+        settleEndSweep(controls, { runIndex: runs.length, ...sweep });
+      }
+      settleBaselineVerdicts(healthyOutcomes(groups), { verdicts, reasons, baseline });
     }
   } finally {
     if (options.keepSandboxes) {
@@ -204,8 +249,8 @@ export async function executeProbeMatrix(args: {
       await source.dispose();
     }
   }
-  if (failed) {
-    throw firstError;
+  for (const settle of baseline.undecided) {
+    settle();
   }
   downgradeCaughtAgainstRedBaselines(runs, baseline, verdicts, reasons);
   runRecords.sort((left, right) => left.runIndex - right.runIndex);
@@ -219,58 +264,24 @@ export async function executeProbeMatrix(args: {
   };
 }
 
-type SandboxSource = Awaited<ReturnType<typeof prepareProbeSandboxSource>>;
-
-/** Every baseline probe once more, in one fresh sandbox, after the whole matrix finished. */
-async function executeEndSweep(args: {
-  source: SandboxSource;
-  runs: ProbeRunPlan[];
-  defaultTimeoutMs: number;
-  spans: ProbeExecutionSpan[];
-  options: ProbeExecutionOptions;
-  runRecords: ProbeRunRecord[];
-}): Promise<ProbeEndSweep> {
-  const runIndex = args.runs.length;
-  const baselines = args.runs.flatMap(run => (run.kind === 'baseline' ? run.baselines : []));
-  if (baselines.length === 0 || !args.runs.some(run => run.kind === 'mutation')) {
-    return { runIndex, ran: false, skipped: NOTHING_TO_SWEEP, failures: [] };
-  }
-  const startedAt = Date.now();
-  let sandbox;
-  try {
-    sandbox = await args.source.createRun();
-  } catch (error) {
-    return { runIndex, ran: false, skipped: error instanceof Error ? error.message : String(error), failures: [] };
-  }
-  const failures: ProbeSweepFailure[] = [];
-  try {
-    for (const planned of baselines) {
-      const result = await executeProbe(planned, 'sweep', { ...args, runIndex, sandbox: sandbox.path });
-      if (baselineVerdict(result.outcome) === 'broken') {
-        failures.push({
-          feature: featureLabel(planned.feature),
-          probe: planned.probe.name,
-          reason: result.reason ?? result.outcome,
-        });
-      }
-    }
-  } finally {
-    if (!args.options.keepSandboxes) {
-      await sandbox.dispose();
-    }
-  }
-  args.runRecords.push({
-    runIndex,
-    kind: 'sweep',
-    ...(args.options.keepSandboxes ? { sandboxPath: sandbox.path } : {}),
-    startedAt,
-    endedAt: Date.now(),
-  });
-  return { runIndex, ran: true, failures };
+/** Every healthy probe with its start-pass result; a feature whose sandbox never got ready failed as a whole. */
+function healthyOutcomes(groups: HealthyGroup[]): BaselineOutcome[] {
+  return groups.flatMap(group =>
+    group.probes.map((planned): BaselineOutcome => {
+      const result = group.results.get(probeKey(planned.feature, planned.probe.name));
+      return group.setupError || !result
+        ? {
+            planned,
+            result: { outcome: 'engine-failed', reason: group.setupError?.message },
+            reason: group.setupError && setupReason(group.setupError),
+          }
+        : { planned, result };
+    }),
+  );
 }
 
 async function executeRun(args: {
-  source: SandboxSource;
+  source: ProbeSandboxSource;
   run: ProbeRunPlan;
   runIndex: number;
   defaultTimeoutMs: number;
@@ -291,9 +302,6 @@ async function executeRun(args: {
   try {
     sandbox = await args.source.createRun();
   } catch (error) {
-    if (run.kind === 'baseline') {
-      baseline.settle();
-    }
     if (error instanceof ProbeSetupError) {
       // setup.post failed: this run is affected — every probe it carries is `broken`.
       for (const planned of plannedProbesOf(run)) {
@@ -332,9 +340,6 @@ async function executeRun(args: {
       });
     }
   } finally {
-    if (run.kind === 'baseline') {
-      baseline.settle();
-    }
     if (!args.options.keepSandboxes) {
       await sandbox.dispose();
     }
@@ -393,30 +398,18 @@ async function evaluateHashGuard(
   };
 }
 
-/**
- * What the baseline run observed, shared with the (concurrent) mutation runs. The
- * baseline run is always run 0, so it is already executing before any mutation run
- * can ask; `settled` resolves when it ends for ANY reason (so nothing waits forever).
- */
+/** What the healthy probes showed, for the mutation verdicts that depend on it. */
 type BaselineLedger = {
   /** Raw outcome of each baseline probe, keyed by `probeKey`. */
   outcomes: Map<string, ProbeOutcome>;
   /** Features (`template#name`) with at least one baseline that failed on its own. */
   redFeatures: Map<string, ProbeVerdictReason>;
-  settled: Promise<void>;
-  settle: () => void;
+  /** Mutation verdicts that hang on a baseline outcome, settled once the whole matrix has finished. */
+  undecided: Array<() => void>;
 };
 
 function createBaselineLedger(): BaselineLedger {
-  let settle!: () => void;
-  const settled = new Promise<void>(resolve => {
-    settle = resolve;
-  });
-  return { outcomes: new Map(), redFeatures: new Map(), settled, settle };
-}
-
-function featureLabel(feature: { template: string; name: string }): string {
-  return `${feature.template}#${feature.name}`;
+  return { outcomes: new Map(), redFeatures: new Map(), undecided: [] };
 }
 
 /**
@@ -455,33 +448,41 @@ function downgradeCaughtAgainstRedBaselines(
  * not untrust the run.
  */
 async function executeBaselineRun(run: Extract<ProbeRunPlan, { kind: 'baseline' }>, ctx: RunContext): Promise<void> {
-  const outcomes = new Map<string, { planned: PlannedProbe; result: ProbeProcessResult }>();
-  const failures: Array<{ planned: PlannedProbe; result: ProbeProcessResult }> = [];
+  const outcomes: BaselineOutcome[] = [];
   for (const planned of run.baselines) {
-    const result = await executeProbe(planned, 'baseline', ctx);
-    outcomes.set(probeKey(planned.feature, planned.probe.name), { planned, result });
+    outcomes.push({ planned, result: await executeProbe(planned, 'baseline', ctx) });
+  }
+  settleBaselineVerdicts(outcomes, ctx);
+}
+
+type BaselineOutcome = {
+  planned: PlannedProbe;
+  result: ProbeProcessResult;
+  /** Overrides the reason derived from `result` when the probe never got to run. */
+  reason?: ProbeVerdictReason;
+};
+
+function settleBaselineVerdicts(
+  outcomes: BaselineOutcome[],
+  ctx: Pick<RunContext, 'verdicts' | 'reasons' | 'baseline'>,
+): void {
+  const failures = outcomes.filter(({ result }) => baselineVerdict(result.outcome) === 'broken');
+  for (const { planned, result, reason } of outcomes) {
     ctx.baseline.outcomes.set(probeKey(planned.feature, planned.probe.name), result.outcome);
-    if (
-      result.outcome === 'author-failed' ||
-      result.outcome === 'op-failed' ||
-      result.outcome === 'timeout' ||
-      result.outcome === 'engine-failed'
-    ) {
-      failures.push({ planned, result });
-      const label = featureLabel(planned.feature);
-      if (!ctx.baseline.redFeatures.has(label)) {
-        ctx.baseline.redFeatures.set(label, outcomeReason(result, 'baseline_failed'));
-      }
+    const label = featureLabel(planned.feature);
+    if (baselineVerdict(result.outcome) === 'broken' && !ctx.baseline.redFeatures.has(label)) {
+      ctx.baseline.redFeatures.set(label, reason ?? outcomeReason(result, 'baseline_failed'));
     }
   }
-  for (const [key, { result }] of outcomes) {
+  for (const { planned, result, reason } of outcomes) {
+    const key = probeKey(planned.feature, planned.probe.name);
     const verdict = baselineVerdict(result.outcome);
     const finalVerdict = failures.length > 0 && verdict === 'proven' ? 'broken' : verdict;
     ctx.verdicts.set(key, finalVerdict);
     if (finalVerdict === 'invalid') {
       ctx.reasons.set(key, outcomeReason(result));
     } else if (verdict === 'broken') {
-      ctx.reasons.set(key, outcomeReason(result, 'baseline_failed'));
+      ctx.reasons.set(key, reason ?? outcomeReason(result, 'baseline_failed'));
     } else if (finalVerdict === 'broken') {
       ctx.reasons.set(key, {
         category: 'baseline_run_untrusted',
@@ -534,10 +535,14 @@ async function executeMutationRun(
         // A control that was already inapplicable in the (untouched) baseline run
         // says nothing about this mutation — it never applied. Only an
         // inapplicability the mutation INTRODUCED is a failure outside the experiment.
-        await ctx.baseline.settled;
-        if (ctx.baseline.outcomes.get(probeKey(control.feature, control.probe.name)) === 'inapplicable') {
-          continue;
-        }
+        // Which one it is only shows once that baseline has run, so it is settled at the end.
+        ctx.baseline.undecided.push(() => {
+          if (ctx.baseline.outcomes.get(probeKey(control.feature, control.probe.name)) !== 'inapplicable') {
+            ctx.verdicts.set(key, 'broken');
+            ctx.reasons.set(key, controlFailure(control, controlResult));
+          }
+        });
+        continue;
       }
       // Only an author-level red gate is legitimate expected overlap. `timeout`,
       // `op-failed`, `engine-failed`, and `inapplicable` are outside-the-experiment
@@ -550,12 +555,7 @@ async function executeMutationRun(
         continue; // attributed overlap: this control's own gate legitimately reddened.
       }
       verdict = 'broken';
-      reason = {
-        category: 'control_failed',
-        message: `control ${control.feature.template}#${control.feature.name}/${control.probe.name} failed: ${
-          controlResult.reason ?? controlResult.outcome
-        }`,
-      };
+      reason = controlFailure(control, controlResult);
       break;
     }
   }
@@ -563,6 +563,13 @@ async function executeMutationRun(
   if (reason) {
     ctx.reasons.set(key, reason);
   }
+}
+
+function controlFailure(control: PlannedProbe, result: ProbeProcessResult): ProbeVerdictReason {
+  return {
+    category: 'control_failed',
+    message: `control ${featureLabel(control.feature)}/${control.probe.name} failed: ${result.reason ?? result.outcome}`,
+  };
 }
 
 /** In-run controls always run in `full`, never in `sweep-only`, and in `hash-sweep` unless the tree is proven restored. */

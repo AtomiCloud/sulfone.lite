@@ -60,6 +60,8 @@ export type ProbeSandboxSource = {
   root: string;
   /** The frozen post-`setup.pre` snapshot tree (never mutated after freeze). */
   snapshotPath: string;
+  /** True when `setup.post` runs in every fork, so a ready sandbox is more than a copy of the snapshot. */
+  hasPostSetup: boolean;
   /** Fork a fresh run sandbox from the snapshot (runs `setup.post`). */
   createRun(): Promise<ProbeSandbox>;
   dispose(): Promise<void>;
@@ -169,6 +171,7 @@ async function prepareInRoot(
     strategy,
     root,
     snapshotPath,
+    hasPostSetup: (args.setup?.post?.length ?? 0) > 0,
     createRun,
     dispose: () => rm(root, { recursive: true, force: true }),
   };

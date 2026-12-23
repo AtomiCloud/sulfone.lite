@@ -173,6 +173,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
       runIndex: run.runIndex,
       kind: run.kind,
       ...(run.mutation ? { mutation: run.mutation } : {}),
+      ...(run.feature ? { feature: run.feature } : {}),
       sandboxPath: run.sandboxPath as string,
     }));
   const payload = {
@@ -218,7 +219,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
           kv(
             sandbox.mutation
               ? `run ${sandbox.runIndex} (${sandbox.mutation.feature}/${sandbox.mutation.probe})`
-              : `run ${sandbox.runIndex} (${sandbox.kind})`,
+              : `run ${sandbox.runIndex} (${sandbox.kind}${sandbox.feature ? ` ${sandbox.feature}` : ''})`,
             sandbox.sandboxPath,
           ),
         ),
@@ -402,6 +403,10 @@ function controlsRows(controls: ProbeControlsRecord): string[] {
       kv('end sweep', ran ? `${failures.length} failure(s)` : `not run — ${skipped}`),
       ...failures.map(failure => `  ${kv(`${failure.feature}/${failure.probe}`, failure.reason)}`),
     );
+  }
+  if (controls.endSweep?.sequentialFrom) {
+    const { feature, reason } = controls.endSweep.sequentialFrom;
+    rows.push(kv('sequential from', `${feature} — ${reason}`));
   }
   if (controls.untrustedReason) {
     rows.push(kv('untrusted', controls.untrustedReason));

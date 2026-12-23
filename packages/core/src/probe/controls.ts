@@ -32,6 +32,11 @@ export type ProbeEndSweep = {
   ran: boolean;
   skipped?: string;
   failures: ProbeSweepFailure[];
+  /**
+   * Present when the sweep could not stay parallel: from this feature on, the healthy
+   * probes ran one after another in one sandbox (see `healthy-pass.ts`).
+   */
+  sequentialFrom?: { feature: string; reason: string };
 };
 
 export type ProbeControlsRecord = {
