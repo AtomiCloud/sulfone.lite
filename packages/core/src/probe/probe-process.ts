@@ -159,13 +159,16 @@ export async function runProbeInSubprocess({
   return { outcome, commands, footprint, reason: stderr.trim() || defaultOutcomeReason(outcome) };
 }
 
-async function readCommands(path: string): Promise<string[] | undefined> {
+/** Report detail only: whatever goes wrong here leaves it out and never touches the verdict. */
+export async function readCommands(path: string): Promise<string[] | undefined> {
   try {
-    return JSON.parse(await readFile(path, 'utf8')) as string[];
+    const commands: unknown = JSON.parse(await readFile(path, 'utf8'));
+    return Array.isArray(commands) && commands.every(command => typeof command === 'string') ? commands : undefined;
   } catch {
     return undefined;
   } finally {
-    await rm(path, { force: true });
+    // What stays behind goes with the run directory.
+    await rm(path, { force: true }).catch(() => undefined);
   }
 }
 

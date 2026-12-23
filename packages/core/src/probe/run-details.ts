@@ -26,7 +26,8 @@ export type ProbeRunDetails = {
     pathSha256: string;
     /**
      * Git tree id of the probed commit: every tracked byte before `setup.pre`. Absent when the
-     * repo is no git repository of its own, or its HEAD moved while the matrix ran.
+     * repo is no git repository of its own, git could not name the tree, or HEAD moved while the
+     * matrix ran.
      */
     trackedTree?: string;
   };
@@ -47,7 +48,11 @@ export type ProbeRunDetails = {
   >;
 };
 
-/** What the probes are about to run: taken before and after the matrix, because it may change under it. */
+/**
+ * What the probes are about to run. Report detail only: what cannot be read is left out and never
+ * fails the run. Taken before and after the matrix, because it may
+ * change under it.
+ */
 export type ProbeInputs = { code: Map<string, ProbeCode>; trackedTree?: string };
 
 export async function identifyInputs(repoPath: string, features: ResolvedFeatureProbes[]): Promise<ProbeInputs> {
@@ -58,7 +63,7 @@ export async function identifyInputs(repoPath: string, features: ResolvedFeature
   );
   return {
     code: new Map(await Promise.all([...files].map(async file => [file, await identifyProbeCode(file)] as const))),
-    trackedTree: await gitTreeForRepositoryRoot(repoPath),
+    trackedTree: await gitTreeForRepositoryRoot(repoPath).catch(() => undefined),
   };
 }
 
