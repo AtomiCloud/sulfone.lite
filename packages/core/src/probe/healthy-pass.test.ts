@@ -1,10 +1,11 @@
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { exists } from '../util';
 import { executeProbeMatrix, type ProbeExecutionOptions } from './executor';
 import { probeKey } from './matrix';
+import { PrivateTmp } from './private-tmp';
 import { resolveProbesFromSource } from './resolve';
 
 // Every probe runs in its own process, so the definitions are real files (see executor.test.ts).
@@ -137,6 +138,14 @@ describe('healthy probes run in parallel, feature by feature', () => {
     ['a hard link', 'echo old > one && ln one two'],
     ['a pipe', 'mkfifo pipe'],
     ['another mode on the repo directory', 'chmod 700 .'],
+    [
+      'an extended attribute',
+      `touch x && ${process.execPath} -e '${[
+        'const { dlopen } = require("bun:ffi")',
+        'const libc = dlopen("libc.so.6", { setxattr: { args: ["cstring", "cstring", "cstring", "u64", "i32"], returns: "i32" } })',
+        'process.exit(libc.symbols.setxattr(Buffer.from("x\\0"), Buffer.from("user.note\\0"), Buffer.from("1\\0"), 1, 0) ? 1 : 0)',
+      ].join(';')}'`,
+    ],
   ])(
     '%s left behind keeps the sweep in one real sandbox',
     async (_label, gate) => {
@@ -217,6 +226,108 @@ describe('healthy probes run in parallel, feature by feature', () => {
     expect(run.endSweep?.sequentialFrom).toBeUndefined();
   }, 60_000);
 
+  // Each of these was red in one shared sandbox and once green in a parallel sweep.
+  const once = (first: string, later: string): Feature => {
+    const sentinel = join(outside, `once-${cases}`);
+    return { gate: `if [ -e ${sentinel} ]; then ${later}; else touch ${sentinel} && ${first}; fi` };
+  };
+  test.each<[string, () => Feature, string]>([
+    ['an old write time', () => ({ gate: 'touch -t 200001010000 x' }), 'test ! -e x || test x -nt a.txt'],
+    ['a write time in the future', () => ({ gate: 'touch -t 209901010000 x' }), 'test ! -e x || test ! x -nt a.txt'],
+    ['an unchanged file written again', () => ({ gate: 'echo healthy > a.txt' }), 'test ! a.txt -nt b.txt'],
+    ['something only its first run leaves', () => once('touch bad', 'touch good'), 'test ! -e bad'],
+    ['something only its later runs leave', () => once('touch good', 'touch bad'), 'test ! -e bad'],
+    ['something only its first run leaves, with a pipe', () => once('touch bad && mkfifo p', 'true'), 'test ! -e bad'],
+  ])(
+    '%s breaks a later feature in parallel as it does one by one',
+    async (_label, leave, need) => {
+      const reference = await sweep({ a: leave(), c: { gate: need } }, { parallelism: 1 });
+      const run = await sweep({ a: leave(), c: { gate: need } });
+
+      // One by one it shows as a broken baseline or as a failed sweep, depending on which run left it.
+      expect(reference.verdicts.includes('broken') || reference.controls.ledger === 'untrusted').toBe(true);
+      const greener = run.verdicts.filter(
+        (verdict, index) => reference.verdicts[index] === 'broken' && verdict !== 'broken',
+      );
+      expect(greener).toEqual([]);
+      expect(run.controls.ledger).toBe('untrusted');
+      expect(run.endSweep?.failures.map(failure => failure.feature)).toEqual(['local/tpl#c']);
+    },
+    60_000,
+  );
+
+  // Changing a group needs a second one to change to.
+  const otherGroup = process.getgroups?.().find(group => group !== process.getgid?.());
+  test.skipIf(otherGroup === undefined)(
+    'another group on a file breaks a later feature in parallel as it does one by one',
+    async () => {
+      const run = await sweep({
+        a: { gate: `touch x && chgrp ${otherGroup} x` },
+        c: { gate: `test "$(stat -c %g x)" != ${otherGroup}` },
+      });
+
+      expect(run.endSweep?.failures.map(failure => failure.feature)).toEqual(['local/tpl#c']);
+    },
+    60_000,
+  );
+
+  test('who wrote a file last is learned, not taken for a real difference', async () => {
+    // From its first run nobody can tell whether `b` writes `out` again when it is already there.
+    const run = await sweep({
+      a: { gate: 'echo same > out' },
+      b: { gate: 'echo same > out && sleep 1' },
+      c: { gate: 'touch mark && test ! -e out || test mark -nt out' },
+    });
+
+    expect(run.verdicts).toEqual([...ALL_GOOD]);
+    expect(run.endSweep?.sequentialFrom).toBeUndefined();
+    // `c` was already done when `b` showed it, so it ran again in the right tree.
+    expect(run.spans.filter(span => span.role === 'sweep' && span.feature === 'local/tpl#c')).toHaveLength(2);
+  }, 60_000);
+
+  test.each([
+    ['the first time', 'test -e mark || echo healthy > a.txt'],
+    ['in a used tree', 'test ! -e mark || echo healthy > a.txt'],
+  ])(
+    'an unchanged file touched only %s is not taken for a real difference either',
+    async (_label, gate) => {
+      const run = await sweep({ a: { gate: 'touch mark' }, b: { gate } });
+
+      expect(run.verdicts).toEqual([...ALL_GOOD]);
+      expect(run.endSweep?.sequentialFrom).toBeUndefined();
+    },
+    60_000,
+  );
+
+  test('one at a time, every healthy probe runs in one shared sandbox, twice', async () => {
+    const run = await sweep(
+      { a: { gate: 'pwd > where' }, c: { gate: 'test "$(cat where)" = "$PWD"' } },
+      { parallelism: 1 },
+    );
+
+    expect(run.verdicts).toEqual([...ALL_GOOD]);
+    expect(run.endSweep?.inOneSandbox).toContain('one probe at a time');
+    const spans = run.spans.toSorted((left, right) => left.startedAt - right.startedAt);
+    expect(spans.map(span => `${span.role} ${span.feature.slice(-1)}`)).toEqual([
+      ...['baseline a', 'baseline b', 'baseline c'],
+      ...['mutation a', 'mutation b', 'mutation c'],
+      ...['sweep a', 'sweep b', 'sweep c'],
+    ]);
+  }, 60_000);
+
+  test('a feature that runs alone has nothing next to it', async () => {
+    const run = await sweep({ b: { setup: 'runsAlone: true,' } });
+
+    expect(run.verdicts).toEqual([...ALL_GOOD]);
+    const [own, others] = [true, false].map(wanted =>
+      run.spans.filter(span => (span.feature === 'local/tpl#b') === wanted),
+    );
+    expect(own).toHaveLength(3);
+    expect(
+      own?.every(span => others?.every(other => other.endedAt <= span.startedAt || other.startedAt >= span.endedAt)),
+    ).toBe(true);
+  }, 60_000);
+
   test('with setup.post the sweep stays in one sandbox', async () => {
     const setup = `setup: { post: ['mkdir -p d && chmod 700 d'] },`;
     const run = await sweep({
@@ -224,7 +335,7 @@ describe('healthy probes run in parallel, feature by feature', () => {
       b: { gate: 'test "$(ls -ld d | cut -c1-10)" = drwx------' },
     });
 
-    expect(run.endSweep?.sequentialFrom?.reason).toContain('setup.post');
+    expect(run.endSweep?.inOneSandbox).toContain('setup.post');
     expect(run.endSweep?.failures.map(failure => failure.feature)).toEqual(['local/tpl#b']);
   }, 60_000);
 
@@ -269,6 +380,106 @@ describe('healthy probes run in parallel, feature by feature', () => {
     expect(run.verdicts).toEqual(Array(6).fill('broken'));
     expect(run.endSweep).toMatchObject({ ran: false });
     expect(run.controls.ledger).toBe('untrusted');
+  }, 60_000);
+});
+
+// Mounting needs root: CI runs this file once more with it (`bun run test:private-tmp`).
+describe.skipIf(process.getuid?.() !== 0)('as root, every sandbox has a private /tmp', () => {
+  let sandboxRoot: string;
+  let name: string;
+
+  beforeAll(async () => {
+    // Not below `/tmp` itself, like the engine's own default.
+    sandboxRoot = join(homedir(), '.cyan', `private-tmp-test-${process.pid}`);
+    await mkdir(sandboxRoot, { recursive: true });
+  });
+  beforeEach(() => {
+    name = `/tmp/cyanprint-private-tmp-${process.pid}-${cases}`;
+  });
+  afterAll(async () => {
+    await rm(sandboxRoot, { recursive: true, force: true });
+  });
+
+  test('probes side by side do not meet there, and the machine never sees it', async () => {
+    const barrier = (own: string) =>
+      `touch ${sandboxRoot}/${own} && for i in $(seq 100); do test -e ${sandboxRoot}/a -a -e ${sandboxRoot}/b && break; sleep .1; done`;
+    const run = await sweep(
+      {
+        a: { gate: `touch ${name} && ${barrier('a')}; sleep 1` },
+        b: { gate: `${barrier('b')}; test -e ${sandboxRoot}/swept || test ! -e ${name}` },
+        c: { mutation: `await repo.write('c.txt', 'sick'); await repo.exec('touch ${sandboxRoot}/swept');` },
+      },
+      { sandboxRoot },
+    );
+
+    expect(run.details.sharedTmp).toBeUndefined();
+    expect(run.verdicts).toEqual([...ALL_GOOD]);
+    expect(await exists(name)).toBe(false);
+  }, 60_000);
+
+  test('the sweep still meets what any earlier run left there', async () => {
+    const byHealthy = await sweep(
+      { a: { gate: 'true' }, b: { gate: `test ! -e ${name}` }, c: { gate: `touch ${name}` } },
+      { sandboxRoot },
+    );
+    const byMutation = await sweep(
+      {
+        a: { mutation: `await repo.write('a.txt', 'sick'); await repo.exec('touch ${name}');` },
+        b: { gate: `test ! -e ${name}` },
+      },
+      { sandboxRoot },
+    );
+
+    for (const run of [byHealthy, byMutation]) {
+      expect(run.verdicts[2]).toBe('proven');
+      expect(run.endSweep?.failures.map(failure => failure.feature)).toEqual(['local/tpl#b']);
+    }
+  }, 60_000);
+
+  test('a deletion there reaches the sweep, not the machine', async () => {
+    await writeFile(name, 'x', 'utf8');
+    try {
+      const run = await sweep({ a: { gate: `rm -f ${name}` }, c: { gate: `test -e ${name}` } }, { sandboxRoot });
+
+      expect(run.verdicts[4]).toBe('proven');
+      expect(run.endSweep?.failures.map(failure => failure.feature)).toEqual(['local/tpl#c']);
+      expect(await exists(name)).toBe(true);
+    } finally {
+      await rm(name, { force: true });
+    }
+  }, 60_000);
+
+  test('something new there in the sweep reaches the features after it, random names do not count', async () => {
+    const usual = await sweep({ a: { gate: 'd=$(mktemp -d) && echo x > "$d/f"' } }, { sandboxRoot });
+    const later = await sweep(
+      {
+        a: { gate: `if [ -e ${name} ]; then touch ${name}.2; else touch ${name}; fi` },
+        c: { gate: `test ! -e ${name}.2` },
+      },
+      { sandboxRoot },
+    );
+
+    expect(usual.endSweep?.sequentialFrom).toBeUndefined();
+    expect(later.endSweep?.sequentialFrom?.reason).toContain(`${name}.2`);
+    expect(later.endSweep?.failures.map(failure => failure.feature)).toEqual(['local/tpl#c']);
+  }, 60_000);
+
+  test('it costs little', async () => {
+    const tmp = await PrivateTmp.open(sandboxRoot, 1);
+    if (!(tmp instanceof PrivateTmp)) {
+      throw new Error(tmp.unavailable);
+    }
+    const time = async (argv: string[]): Promise<number> => {
+      const startedAt = performance.now();
+      for (let count = 0; count < 20; count += 1) {
+        expect(await Bun.spawn(argv).exited).toBe(0);
+      }
+      return (performance.now() - startedAt) / 20;
+    };
+    const [plain, wrapped] = [await time(['true']), await time(tmp.wrap('cost', 'cost', ['true']))];
+    console.log(`private /tmp: ${(wrapped - plain).toFixed(1)} ms per probe`);
+
+    expect(wrapped - plain).toBeLessThan(250);
   }, 60_000);
 });
 

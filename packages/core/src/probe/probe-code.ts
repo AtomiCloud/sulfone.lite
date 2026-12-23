@@ -10,9 +10,20 @@ export type ProbeCode = {
    * for one whose files could not all be read.
    */
   sha256?: string;
-  /** Imports the hash does NOT cover: packages, resolved outside the probe source. */
+  /**
+   * What the hash does NOT cover: packages, resolved outside the probe source, and any
+   * place that can load a file only running the code would name. The hash is the whole
+   * code only when this is absent.
+   */
   uncovered?: string[];
 };
+
+/**
+ * Ways to load code or data that an import scan does not see. Broad on purpose: a word in
+ * a string counts too, because calling a complete hash incomplete only costs a rerun.
+ */
+const LOADS_AT_RUN_TIME =
+  /\bimport\s*\((?!\s*(?:"[^"]*"|'[^']*')\s*[,)])|\bimport\.meta\b|\b(?:require|eval|Function|constructor|globalThis|global|Bun)\b|\bprocess\b(?!\.(?:env|platform|arch)\b)/g;
 
 export async function identifyProbeCode(entry: string): Promise<ProbeCode> {
   const hashes = new Map<string, string>();
@@ -27,7 +38,12 @@ export async function identifyProbeCode(entry: string): Promise<ProbeCode> {
     if (!loader) {
       return;
     }
-    for (const { path } of new Bun.Transpiler({ loader }).scanImports(content)) {
+    const transpiler = new Bun.Transpiler({ loader });
+    // Transpiled: without comments and types.
+    for (const [found] of transpiler.transformSync(content).matchAll(LOADS_AT_RUN_TIME)) {
+      uncovered.add(`${relative(dirname(entry), file)} may load more at run time: ${found.replace(/\s*\($/, '(…)')}`);
+    }
+    for (const { path } of transpiler.scanImports(content)) {
       if (path.startsWith('.')) {
         await visit(Bun.resolveSync(path, dirname(file)));
       } else {

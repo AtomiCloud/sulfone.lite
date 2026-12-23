@@ -35,6 +35,26 @@ test('the hash follows local imports and ignores where the source lives', async 
   expect(one.uncovered).toEqual(['yaml']);
 });
 
+test.each([
+  ['a computed import', "const name = './' + 'helper.ts';\nexport const help = await import(name);\n"],
+  ['a template import', 'const name = "x";\nexport const help = await import(`./${name}.ts`);\n'],
+  ['a computed require', "const name = './x';\nexport const help = require(name);\n"],
+  ['a file read by its place', "export const help = await Bun.file(import.meta.dir + '/x').text();\n"],
+  ['a file read', "import { readFileSync } from 'node:fs';\nexport const help = readFileSync('x');\n"],
+])('%s is reported as not covered', async (label, helper) => {
+  const code = await identifyProbeCode(await write(label.replaceAll(' ', '-'), helper));
+
+  expect(code.uncovered?.length).toBeGreaterThan(1);
+});
+
+test('a literal import() is followed, and a word in a comment means nothing', async () => {
+  const helper = "// import(anything) or require(it)\nexport const help = await import('./more.ts');\n";
+  const source = await write('literal', helper);
+  await writeFile(join(root, 'literal/probes/lib/more.ts'), 'export default 1;\n');
+
+  expect((await identifyProbeCode(source)).uncovered).toEqual(['yaml']);
+});
+
 test('a missing import yields no hash instead of a partial one', async () => {
   const source = await write('broken', `export * from './gone';\n`);
 

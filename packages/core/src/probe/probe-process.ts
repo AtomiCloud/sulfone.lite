@@ -75,8 +75,10 @@ function runnerSpawnArgs(payload: string): string[] {
 export async function runProbeInSubprocess(
   args: ProbeRunnerPayload,
   meter: FootprintMeter,
+  /** Puts something in front of the runner that replaces itself with it. */
+  wrap: (argv: string[]) => string[] = argv => argv,
 ): Promise<ProbeProcessResult> {
-  const proc = Bun.spawn(runnerSpawnArgs(JSON.stringify(args)), {
+  const proc = Bun.spawn(wrap(runnerSpawnArgs(JSON.stringify(args))), {
     stdin: 'ignore',
     stdout: 'ignore',
     stderr: 'pipe',

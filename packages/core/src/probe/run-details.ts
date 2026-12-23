@@ -39,6 +39,11 @@ export type ProbeRunDetails = {
   /** Snapshot and `setup.pre`, before the first probe. */
   setupMs: number;
   endSweepMs?: number;
+  /**
+   * Present when the probes shared the machine's `/tmp` and `TMPDIR`, and why. With more
+   * than one at a time, one probe's files there could then hide another's failure.
+   */
+  sharedTmp?: string;
   environment: {
     bun: string;
     platform: string;
@@ -84,6 +89,7 @@ export async function buildRunDetails(args: {
   footprint?: Footprint;
   setupMs: number;
   endSweepMs?: number;
+  sharedTmp?: string;
   trackedTree?: string;
   /** From before the first probe ran. */
   code: CodeIdentities;
@@ -124,6 +130,7 @@ export async function buildRunDetails(args: {
     totalMs: Date.now() - args.startedAt,
     setupMs: args.setupMs,
     ...(args.endSweepMs === undefined ? {} : { endSweepMs: args.endSweepMs }),
+    ...(args.sharedTmp === undefined ? {} : { sharedTmp: args.sharedTmp }),
     environment: {
       bun: Bun.version,
       platform: `${process.platform}-${process.arch}`,

@@ -136,5 +136,10 @@ export type ProbeDefinition = {
   contractVersion: number;
   sandbox?: ProbeSandboxConfig;
   setup?: ProbeSetupConfig;
+  /**
+   * Nothing else runs next to this feature's probes. For what no sandbox separates: a
+   * fixed port, a daemon, a tool cache in the home directory.
+   */
+  runsAlone?: boolean;
   probes: Probe[];
 };

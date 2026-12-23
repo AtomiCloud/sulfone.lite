@@ -371,7 +371,16 @@ const PROBE_OPTIONS: CliOptionSpec[] = [
     value: '<mode>',
     description: 'mutation validation: full (default), hash-sweep (fingerprint guard), or sweep-only',
   },
-  { flag: 'parallel', value: '<n>', description: 'run up to N matrix runs concurrently' },
+  {
+    flag: 'parallel',
+    value: '<n>',
+    description: 'run up to N matrix runs concurrently; 1 is the exact reference, one probe at a time',
+  },
+  {
+    flag: 'compare',
+    value: '<file>',
+    description: 'fail if any verdict differs from an earlier --report file (e.g. a parallel run against --parallel 1)',
+  },
   {
     flag: 'max-memory',
     value: '<MB>',

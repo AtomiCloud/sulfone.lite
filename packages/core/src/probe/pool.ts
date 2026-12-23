@@ -13,6 +13,8 @@ export type PoolTask = {
   estimateMs?(): number | undefined;
   /** Memory the task is expected to need at its fullest, asked again every time a slot frees. */
   memoryMb?(): number;
+  /** Must have the machine to itself: nothing runs next to it. */
+  alone?: boolean;
   run(): Promise<void>;
 };
 
@@ -33,7 +35,13 @@ export async function runPool(tasks: PoolTask[], limits: PoolLimits): Promise<vo
   const running = new Map<Promise<void>, PoolTask>();
   const slots = Math.max(1, Math.floor(limits.parallelism) || 1);
   const fits = (task: PoolTask): boolean => {
-    if (running.size === 0 || limits.memoryMb === undefined) {
+    if (running.size === 0) {
+      return true;
+    }
+    if (task.alone || [...running.values()].some(each => each.alone)) {
+      return false;
+    }
+    if (limits.memoryMb === undefined) {
       return true;
     }
     const needed = [task, ...running.values()].reduce((sum, each) => sum + (each.memoryMb?.() ?? 0), 0);

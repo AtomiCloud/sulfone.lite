@@ -13,3 +13,4 @@ jobs:
           namespacelabs: 'false'
       - run: nix develop .#ci -c bun install --frozen-lockfile
       - run: nix develop .#ci -c bun run ci:local
+      - run: nix develop .#ci -c ./scripts/ci/private-tmp-test.sh

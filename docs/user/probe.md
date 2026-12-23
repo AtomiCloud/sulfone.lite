@@ -38,7 +38,13 @@ cyanprint probe --template ./my-template --update-manifest
 - **Explicit-source mode** (`--probes` + `--features`): both inputs are yours; features match the source's `probes/<name>.ts` directly. The run asserts nothing about any template's declared promises, so the manifest gate is skipped. `--features` is a JSON array of `{"template":"owner/name","name":"feature"}` identities (bare names allowed when the probe source is a template dir).
 - `--feature` / `--probe` select subsets (a selected mutation implicitly includes its feature's baselines). Selection output is labelled `selection` — it is a debug view, never matrix results; verdict parity between the two entry points is defined over full matrices only.
 - `--parallel <n>` bounds concurrent matrix runs, and memory bounds them too: another run starts only while all running ones are expected to fit in `--max-memory <MB>` (default on Linux: 75% of what the machine or container has available at the start; elsewhere no limit). What a feature needs is measured the first time it runs, and taken as at least 1024 MB until then (always, with `setup.post`). One run may always go, however big; `--timeout <seconds>` sets the default per-probe timeout (`setup.pre`/`setup.post` commands have their own, longer timeout: 10 minutes, or `--timeout` when that is longer); `--keep-sandbox` retains the snapshot and per-run sandboxes (paths printed); `--report <file>` / `--json` emit the machine-readable run report.
-- `--controls <mode>` picks how a `caught` verdict is shown to be the sabotage's doing (see below). Exit code 1 on any `missed` or `broken` verdict, an `untrusted` ledger, or any hard error.
+- `--controls <mode>` picks how a `caught` verdict is shown to be the sabotage's doing (see below). Exit code 1 on any `missed` or `broken` verdict, an `untrusted` ledger, a difference found by `--compare`, or any hard error.
+- `--parallel 1` is the reference: one probe at a time, all healthy probes in one shared sandbox, the machine's own `/tmp`. `--compare <file>` runs the matrix and fails on every verdict that is not the same as in an earlier `--report` file. Use the two together as a safety net, for example every night and before a release, because some interference only a real one-by-one run can show:
+
+```bash
+cyanprint probe ./my-app --template ./my-template --controls sweep-only --report parallel.json
+cyanprint probe ./my-app --template ./my-template --controls sweep-only --parallel 1 --compare parallel.json
+```
 
 ### Controls
 
@@ -54,15 +60,21 @@ A red gate only counts as `caught` if nothing else can have turned it red.
 
 The **end sweep** runs every healthy probe once more. If one is red then, the machine or the tree changed under the matrix: the report's `controls.ledger` becomes `untrusted` and no verdict of that run may be relied on.
 
-In the two sweep modes the healthy probes run feature by feature in parallel, each feature in its own sandbox. The sweep still shows that no gate breaks in a tree the gates before it have used: every feature starts from the repo plus everything the earlier features left behind, and the engine checks afterwards that this was exactly the tree they leave. Where it was not, or where leftovers cannot be copied (a file naming its own sandbox path, a socket or hard link, random content, any repo with `setup.post`), the remaining features run one after another in one sandbox and `controls.endSweep.sequentialFrom` says from where and why.
+In the two sweep modes the healthy probes run feature by feature in parallel, each feature in its own sandbox. The sweep still shows that no gate breaks in a tree the gates before it have used: every feature starts from the repo plus everything the earlier features left behind on their first run, and the engine checks afterwards that this is exactly the tree they leave — paths, content, modes, owners, groups, and write times. Two runs never write at the same moment, so a write time is compared by what it says: as old as the repo, written while feature _x_ ran, or set by hand, which must match exactly.
 
-What a gate leaves outside its sandbox (`/tmp`, a home directory cache, a daemon) is not part of this: parallel features may meet it in any order. Neither are timestamps, extended attributes and ACLs of what it leaves inside.
+Where the tree was another one, or where leftovers cannot be copied (a file naming its own sandbox path, a socket, a hard link, an extended attribute or ACL, random content), the remaining features also run one after another in that real sandbox, and `controls.endSweep.sequentialFrom` says from where and why. A red counts wherever it shows up. With `--parallel 1` or any `setup.post`, all healthy probes run in one shared sandbox, twice, and `controls.endSweep.inOneSandbox` says so.
+
+Outside the sandbox:
+
+- **`/tmp` and `TMPDIR`**: with more than one run at a time, every sandbox sees the machine's directory with a private layer on top, and the end sweep also sees what all runs before it left there. This needs Linux, root, and a run directory (`CYANPRINT_RUN_DIR`) outside `/tmp`. Elsewhere the probes share `/tmp`, and `details.sharedTmp` in the report says why. A daemon still sees the machine's own `/tmp`: do not pass it a path there (`docker run -v /tmp/…`), and do not use a lock file there to keep features apart.
+- **Ports, daemons, caches in the home directory** are shared. Put `runsAlone: true` in the probe definition of a feature that needs one to itself: nothing else then runs next to its probes. In `full` and `hash-sweep` every other mutation runs that feature's healthy probes too, so there one such feature makes the whole matrix run one at a time.
+- Never compared: inode numbers, access times and `ctime`. A gate that depends on those, or on a cache it shares with another feature, is what `--parallel 1 --compare` is for.
 
 ### Report details
 
 Memory and processes are sampled, at most five times a second, so a short spike can be missed, and Linux only. The matrix total is every probe plus the engine's own process, without setup commands and the copying of sandboxes. Work a command hands to a daemon (`nix-daemon`, `dockerd`) is in none of these numbers.
 
-Next to the verdicts, `details` in `--report`/`--json` carries timings (`setupMs`, `endSweepMs`, and every run of every probe), the `footprint` of the matrix and of every run — `cpuSeconds`, `peakMemoryMb` (heap and stack of all its processes added up) and `peakProcesses` — and what each proof rests on: a hash of the probe's code with its local imports, the commands each run gave `repo.exec`, the git tree of the probed repo's tracked files, and a hash of `PATH`. It does not say which files a command read — the engine cannot know that, so treat every proof as covering the whole tree, including ignored files `setup.pre` produced, which the git tree does not cover.
+Next to the verdicts, `details` in `--report`/`--json` carries timings (`setupMs`, `endSweepMs`, and every run of every probe), the `footprint` of the matrix and of every run — `cpuSeconds`, `peakMemoryMb` (heap and stack of all its processes added up) and `peakProcesses` — and what each proof rests on: a hash of the probe's code with its local imports (`code.uncovered` lists what may load more: packages, computed imports, file reads; the hash is the whole code only without it), the commands each run gave `repo.exec`, the git tree of the probed repo's tracked files, and a hash of `PATH`. It does not say which files a command read — the engine cannot know that, so treat every proof as covering the whole tree, including ignored files `setup.pre` produced, which the git tree does not cover.
 
 ## Test-flow probe tier
 

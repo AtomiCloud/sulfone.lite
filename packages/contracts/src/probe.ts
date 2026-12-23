@@ -159,6 +159,11 @@ export type ProbeDefinition = {
   contractVersion: number;
   sandbox?: ProbeSandboxConfig;
   setup?: ProbeSetupConfig;
+  /**
+   * Nothing else runs next to this feature's probes. For what no sandbox separates: a
+   * fixed port, a daemon, a tool cache in the home directory.
+   */
+  runsAlone?: boolean;
   probes: Probe[];
 };
 
@@ -209,6 +214,7 @@ export const ProbeDefinitionSchema: z.ZodType<ProbeDefinition> = z
     contractVersion: z.number().int().positive(),
     sandbox: ProbeSandboxConfigSchema.optional(),
     setup: ProbeSetupConfigSchema.optional(),
+    runsAlone: z.boolean().optional(),
     // Probe names must be unique within a definition: verdicts, the run matrix,
     // and the manifest all key a probe by `(template, feature, name)`, so two
     // probes sharing a name would silently overwrite each other's verdicts (an

@@ -148,6 +148,9 @@ export async function probeCommand(argv: string[]): Promise<void> {
     return;
   }
 
+  // Read before the run: a typo must not cost a whole matrix, and --report may overwrite the file.
+  const compareFlag = flagString(flags, 'compare');
+  const earlier = compareFlag ? await readEarlierRun(compareFlag) : undefined;
   const selection = buildSelection(flagString(flags, 'feature'), flagString(flags, 'probe'));
   const options: ProbeExecutionOptions = {
     parallelism: parseParallel(flagString(flags, 'parallel')),
@@ -178,6 +181,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
       ...(run.feature ? { feature: run.feature } : {}),
       sandboxPath: run.sandboxPath as string,
     }));
+  const differences = earlier && compareRuns(earlier, { report: result.report, controls: result.controls });
   const payload = {
     mode,
     repo: repoPath,
@@ -189,6 +193,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
     controls: controlsPayload(result.controls),
     report: result.report,
     details: { engine: VERSION, ...result.details },
+    ...(differences ? { comparison: { with: compareFlag, differences } } : {}),
     ...(options.keepSandboxes ? { snapshotPath: result.snapshotPath, sandboxes } : {}),
   };
 
@@ -196,7 +201,18 @@ export async function probeCommand(argv: string[]): Promise<void> {
   if (reportPath) {
     await writeFile(reportPath, JSON.stringify(payload, null, 2), 'utf8');
   }
-  const failed = counts.missed > 0 || counts.broken > 0 || result.controls.ledger === 'untrusted';
+  const failed =
+    counts.missed > 0 ||
+    counts.broken > 0 ||
+    result.controls.ledger === 'untrusted' ||
+    (differences !== undefined && differences.length > 0);
+  if (differences && differences.length > 0) {
+    // On stderr too, so that it is seen next to `--json`.
+    console.error(failure(`the verdicts differ from ${compareFlag} in ${differences.length} place(s)`));
+    for (const { subject, before, now } of differences) {
+      console.error(`  ${subject}: ${before} there, ${now} here`);
+    }
+  }
   if (json) {
     printJson(payload);
   } else {
@@ -206,6 +222,9 @@ export async function probeCommand(argv: string[]): Promise<void> {
     }
     if (result.controls.mode !== 'full') {
       printSection('Controls', controlsRows(result.controls));
+    }
+    if (result.details.sharedTmp !== undefined && result.details.parallelism > 1) {
+      printSection('Isolation', [kv('/tmp', `shared by probes running side by side — ${result.details.sharedTmp}`)]);
     }
     printSection('Verdicts', verdictRows(result.report));
     printSection('Summary', [
@@ -232,6 +251,41 @@ export async function probeCommand(argv: string[]): Promise<void> {
   if (failed) {
     process.exitCode = 1;
   }
+}
+
+/** The part of a `--report` file that says what was proven. */
+type EarlierRun = { report: ProbeRunReport; controls: { ledger: string } };
+
+async function readEarlierRun(file: string): Promise<EarlierRun> {
+  const parsed = JSON.parse(await readFile(resolve(file), 'utf8')) as Partial<EarlierRun> | null;
+  if (!Array.isArray(parsed?.report?.features) || typeof parsed.controls?.ledger !== 'string') {
+    throw new Error(`--compare needs a file written by --report: ${file}`);
+  }
+  return parsed as EarlierRun;
+}
+
+/** Every probe whose verdict is not the same in both runs, a probe only one of them has included. */
+function compareRuns(
+  earlier: EarlierRun,
+  current: EarlierRun,
+): Array<{ subject: string; before: string; now: string }> {
+  const outcomes = ({ report, controls }: EarlierRun): Map<string, string> =>
+    new Map([
+      ['ledger', controls.ledger],
+      ...report.features.flatMap(feature =>
+        feature.probes.map(
+          probe => [`${feature.template}#${feature.name}/${probe.name}`, probe.verdict as string] as const,
+        ),
+      ),
+    ]);
+  const [before, now] = [outcomes(earlier), outcomes(current)];
+  return [...new Set([...before.keys(), ...now.keys()])]
+    .filter(subject => before.get(subject) !== now.get(subject))
+    .map(subject => ({
+      subject,
+      before: before.get(subject) ?? 'not run',
+      now: now.get(subject) ?? 'not run',
+    }));
 }
 
 /** Re-throw drift failures with the author-facing regenerate hint attached. */
@@ -406,6 +460,9 @@ function controlsRows(controls: ProbeControlsRecord): string[] {
       kv('end sweep', ran ? `${failures.length} failure(s)` : `not run — ${skipped}`),
       ...failures.map(failure => `  ${kv(`${failure.feature}/${failure.probe}`, failure.reason)}`),
     );
+  }
+  if (controls.endSweep?.inOneSandbox) {
+    rows.push(kv('in one sandbox', controls.endSweep.inOneSandbox));
   }
   if (controls.endSweep?.sequentialFrom) {
     const { feature, reason } = controls.endSweep.sequentialFrom;
