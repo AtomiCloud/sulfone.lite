@@ -20,6 +20,7 @@ import {
 } from '@cyanprint/core';
 import { parseFlags, flagBool, flagString, parseParallel } from '../args';
 import { failure, kv, printJson, printSection, success } from '../ui';
+import { VERSION } from '../version';
 
 /**
  * `cyanprint probe` (FR12/FR13): prove feature promises against an ALREADY
@@ -153,6 +154,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
     timeoutMs: parseTimeoutSeconds(flagString(flags, 'timeout')),
     keepSandboxes: flagBool(flags, 'keep-sandbox'),
     controls: controlsMode,
+    shareCommands: !flagBool(flags, 'rerun-shared-commands'),
   };
 
   const result = await runProbeMatrix({ repoPath, probeSources, features, selection, options });
@@ -186,6 +188,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
     counts,
     controls: controlsPayload(result.controls),
     report: result.report,
+    details: { engine: VERSION, ...result.details },
     ...(options.keepSandboxes ? { snapshotPath: result.snapshotPath, sandboxes } : {}),
   };
 

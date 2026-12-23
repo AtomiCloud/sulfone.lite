@@ -1,8 +1,14 @@
+import { readFile, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import type { ProbeFeatureIdentity } from '@cyanprint/contracts';
-import { OUTCOME_BY_EXIT, PROBE_RUNNER_SUBCOMMAND, type ProbeOutcome } from './probe-runner-protocol';
+import {
+  OUTCOME_BY_EXIT,
+  PROBE_RUNNER_SUBCOMMAND,
+  RUNNER_EXIT,
+  type ProbeOutcome,
+  type ProbeRunnerNotes,
+  type ProbeRunnerPayload,
+} from './probe-runner-protocol';
 import { collectPipe, drainPipe, killProcessTree, trackProcessGroup } from './spawn';
-import type { ProbeSource } from './matrix';
 
 // The outcome vocabulary and exit-code mapping live in `probe-runner-protocol.ts`,
 // the single source of truth shared with the child runner. Re-exported here so the
@@ -13,6 +19,13 @@ export type ProbeProcessResult = {
   outcome: ProbeOutcome;
   /** Child diagnostic retained for verdict provenance when the outcome is non-pass. */
   reason?: string;
+  /** What the runner noted down; absent when it was killed before it could. */
+  notes?: ProbeRunnerNotes;
+  /**
+   * Set when the probe has NOT run: its first command is running for another probe
+   * right now (see `shared-command.ts`). Call again once that key has settled.
+   */
+  waitingFor?: string;
 };
 
 const RUNNER_PATH = fileURLToPath(new URL('./probe-runner.ts', import.meta.url));
@@ -63,21 +76,8 @@ function runnerSpawnArgs(payload: string): string[] {
  * daemonization) escapes the kill — a DOCUMENTED, out-of-scope limitation. The
  * runner payload rides argv, never the environment, for the same reason.
  */
-export async function runProbeInSubprocess(args: {
-  source: ProbeSource;
-  feature: ProbeFeatureIdentity;
-  probeName: string;
-  sandboxPath: string;
-  timeoutMs: number;
-}): Promise<ProbeProcessResult> {
-  const payload = JSON.stringify({
-    source: args.source,
-    feature: args.feature,
-    probeName: args.probeName,
-    sandboxPath: args.sandboxPath,
-    timeoutMs: args.timeoutMs,
-  });
-  const proc = Bun.spawn(runnerSpawnArgs(payload), {
+export async function runProbeInSubprocess(args: ProbeRunnerPayload): Promise<ProbeProcessResult> {
+  const proc = Bun.spawn(runnerSpawnArgs(JSON.stringify(args)), {
     stdin: 'ignore',
     stdout: 'ignore',
     stderr: 'pipe',
@@ -127,8 +127,12 @@ export async function runProbeInSubprocess(args: {
     release();
   }
 
+  const notes = args.notesPath === undefined ? undefined : await readNotes(args.notesPath);
   if (timedOut) {
     return { outcome: 'timeout', reason: `probe timed out after ${args.timeoutMs}ms` };
+  }
+  if (exitCode === RUNNER_EXIT.waiting && notes?.waitingFor !== undefined) {
+    return { outcome: 'engine-failed', reason: 'the probe has not run yet', waitingFor: notes.waitingFor };
   }
   const outcome = exitCode === null ? undefined : OUTCOME_BY_EXIT[exitCode];
   if (!outcome) {
@@ -144,9 +148,19 @@ export async function runProbeInSubprocess(args: {
     };
   }
   if (outcome === 'passed') {
-    return { outcome };
+    return { outcome, notes };
   }
-  return { outcome, reason: stderr.trim() || defaultOutcomeReason(outcome) };
+  return { outcome, notes, reason: stderr.trim() || defaultOutcomeReason(outcome) };
+}
+
+async function readNotes(path: string): Promise<ProbeRunnerNotes | undefined> {
+  try {
+    return JSON.parse(await readFile(path, 'utf8')) as ProbeRunnerNotes;
+  } catch {
+    return undefined;
+  } finally {
+    await rm(path, { force: true });
+  }
 }
 
 function defaultOutcomeReason(outcome: Exclude<ProbeOutcome, 'passed'>): string {

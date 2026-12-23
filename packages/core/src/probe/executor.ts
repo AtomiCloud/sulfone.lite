@@ -1,7 +1,10 @@
+import { mkdir } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
+import { join } from 'node:path';
 import type { ProbeVerdict, ProbeVerdictReason } from '@cyanprint/contracts';
 import { markEngineRunDirRetained } from '@cyanprint/contracts/run-dir';
-import { ProbeSetupError, prepareProbeSandboxSource, type ProbeSandboxSource } from './sandbox';
+import { buildRunDetails, type ProbeExecutionSpan, type ProbeRole, type ProbeRunDetails } from './run-details';
+import { gitTextOrUndefined, ProbeSetupError, prepareProbeSandboxSource, type ProbeSandboxSource } from './sandbox';
 import { runProbeInSubprocess, type ProbeOutcome, type ProbeProcessResult } from './probe-process';
 import {
   buildProbeMatrix,
@@ -21,12 +24,13 @@ import {
 } from './controls';
 import {
   groupByFeature,
-  runHealthyStart,
+  healthyStartTask,
   runHealthySweep,
   type HealthyGroup,
   type HealthyPassContext,
 } from './healthy-pass';
 import { runPool, type PoolTask } from './pool';
+import type { SharedCommandAccess } from './shared-command';
 import { captureTreeIntegrity, describeTreeIntegrityDifference, type TreeIntegrity } from './tree-integrity';
 
 /** Engine default per-probe timeout (FR10); per-probe `timeoutMs` overrides it. */
@@ -66,18 +70,11 @@ export type ProbeExecutionOptions = {
   sandboxRoot?: string;
   /** How mutations are validated (default `full`); see {@link ProbeControlsMode}. */
   controls?: ProbeControlsMode;
-};
-
-export type ProbeRole = 'baseline' | 'mutation' | 'control' | 'sweep';
-
-/** A probe execution interval, for overlap/serialization assertions (AC11). */
-export type ProbeExecutionSpan = {
-  runIndex: number;
-  role: ProbeRole;
-  feature: string;
-  probe: string;
-  startedAt: number;
-  endedAt: number;
+  /**
+   * Let healthy probes that open with the same command on the same tree run it once per
+   * pass (default true; no effect in `full`). See `shared-command.ts`.
+   */
+  shareCommands?: boolean;
 };
 
 export type ProbeRunRecord = {
@@ -103,6 +100,7 @@ export type ProbeMatrixExecution = {
   snapshotPath?: string;
   /** How the mutations were validated, and whether the ledger may be trusted. */
   controls: ProbeControlsRecord;
+  details: ProbeRunDetails;
 };
 
 /**
@@ -118,11 +116,13 @@ export async function executeProbeMatrix(args: {
   features: ResolvedFeatureProbes[];
   options?: ProbeExecutionOptions;
 }): Promise<ProbeMatrixExecution> {
+  const startedAt = Date.now();
   const options = args.options ?? {};
   const runs = buildProbeMatrix(args.features);
   const config = mergeProbeRunConfig(args.features);
   const defaultTimeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
 
+  const parallelism = options.parallelism ?? availableParallelism();
   const controls: ProbeControlsRecord = { mode: options.controls ?? 'full', ledger: 'trusted', hashGuards: [] };
 
   let source;
@@ -154,6 +154,13 @@ export async function executeProbeMatrix(args: {
         runs: [],
         spans: [],
         controls,
+        details: await buildRunDetails({
+          features: args.features,
+          spans: [],
+          startedAt,
+          parallelism,
+          setupMs: Date.now() - startedAt,
+        }),
       };
     }
     throw error;
@@ -164,6 +171,10 @@ export async function executeProbeMatrix(args: {
   const spans: ProbeExecutionSpan[] = [];
   const runRecords: ProbeRunRecord[] = [];
   const baseline = createBaselineLedger();
+  const setupMs = Date.now() - startedAt;
+  let endSweepMs: number | undefined;
+  let snapshotTree: string | undefined;
+  const notesDir = join(source.root, 'notes');
   const runTask = (run: ProbeRunPlan, runIndex: number): PoolTask => ({
     run: async () => {
       const startedAt = Date.now();
@@ -178,30 +189,34 @@ export async function executeProbeMatrix(args: {
         options,
         controls,
         baseline,
+        notesDir,
       });
       runRecords.push({ ...record, runIndex, kind: run.kind, startedAt, endedAt: Date.now() });
     },
   });
   try {
+    await mkdir(notesDir, { recursive: true });
+    snapshotTree = (await gitTextOrUndefined(source.snapshotPath, ['rev-parse', 'HEAD^{tree}']))?.trim();
     if (controls.mode === 'full' || !runs.some(run => run.kind === 'mutation')) {
-      await runPool(runs.map(runTask), options.parallelism ?? availableParallelism());
+      await runPool(runs.map(runTask), parallelism);
       if (controls.mode !== 'full') {
         settleEndSweep(controls, { runIndex: runs.length, ran: false, skipped: NOTHING_TO_SWEEP, failures: [] });
       }
     } else {
       // The end sweep vouches for the mutations, so the healthy probes need not share one
       // sandbox to do it: they run feature by feature, in parallel (see `healthy-pass.ts`).
-      const parallelism = options.parallelism ?? availableParallelism();
       const groups = groupByFeature(runs.flatMap(run => (run.kind === 'baseline' ? run.baselines : [])));
       const healthy: HealthyPassContext = {
         source,
-        runProbe: (planned, role, sandbox) =>
-          executeProbe(planned, role, {
-            runIndex: role === 'sweep' ? runs.length : 0,
-            sandbox,
-            defaultTimeoutMs,
-            spans,
-          }),
+        shareCommands: options.shareCommands ?? true,
+        timeoutOf: planned => planned.probe.timeoutMs ?? defaultTimeoutMs,
+        runProbe: (planned, role, sandbox, share) =>
+          executeProbe(
+            planned,
+            role,
+            { runIndex: role === 'sweep' ? runs.length : 0, sandbox, defaultTimeoutMs, spans, notesDir },
+            share,
+          ),
         finish: async (sandbox, kind, feature, startedAt) => {
           runRecords.push({
             runIndex: kind === 'sweep' ? runs.length : 0,
@@ -216,18 +231,22 @@ export async function executeProbeMatrix(args: {
           }
         },
       };
-      await runPool(
-        [
-          ...groups.map(group => ({ run: () => runHealthyStart(group, healthy) })),
-          ...runs.flatMap((run, runIndex) => (run.kind === 'mutation' ? [runTask(run, runIndex)] : [])),
-        ],
-        parallelism,
-      );
+      const tasks: PoolTask[] = groups.map(group => healthyStartTask(group, healthy));
+      for (const [runIndex, run] of runs.entries()) {
+        if (run.kind === 'mutation') {
+          // The healthy probes go first, so by now most features have shown how long their gate takes.
+          const own = groups.find(group => group.feature === featureLabel(run.mutation.feature));
+          tasks.push({ ...runTask(run, runIndex), stage: 1, estimateMs: () => own?.durationMs });
+        }
+      }
+      await runPool(tasks, parallelism);
       if (groups.length === 0) {
         settleEndSweep(controls, { runIndex: runs.length, ran: false, skipped: NOTHING_TO_SWEEP, failures: [] });
       } else {
         // Only now: a sweep that starts before the last mutation ended vouches for nothing.
+        const sweepStartedAt = Date.now();
         const { overturned, ...sweep } = await runHealthySweep(groups, parallelism, healthy);
+        endSweepMs = Date.now() - sweepStartedAt;
         for (const [key, result] of overturned) {
           for (const group of groups) {
             if (group.results.has(key)) {
@@ -261,6 +280,15 @@ export async function executeProbeMatrix(args: {
     spans,
     snapshotPath: options.keepSandboxes ? source.snapshotPath : undefined,
     controls,
+    details: await buildRunDetails({
+      features: args.features,
+      spans,
+      startedAt,
+      parallelism,
+      setupMs,
+      endSweepMs,
+      snapshotTree,
+    }),
   };
 }
 
@@ -291,8 +319,9 @@ async function executeRun(args: {
   options: ProbeExecutionOptions;
   controls: ProbeControlsRecord;
   baseline: BaselineLedger;
+  notesDir: string;
 }): Promise<{ mutation?: { feature: string; probe: string }; sandboxPath?: string }> {
-  const { run, runIndex, defaultTimeoutMs, verdicts, spans, baseline } = args;
+  const { run, runIndex, defaultTimeoutMs, verdicts, spans, baseline, notesDir } = args;
   const mutationLabel =
     run.kind === 'mutation'
       ? { feature: `${run.mutation.feature.template}#${run.mutation.feature.name}`, probe: run.mutation.probe.name }
@@ -324,6 +353,7 @@ async function executeRun(args: {
         reasons: args.reasons,
         spans,
         baseline,
+        notesDir,
       });
     } else {
       const integrity = args.controls.mode === 'hash-sweep' ? await fingerprint(sandbox.path) : undefined;
@@ -335,6 +365,7 @@ async function executeRun(args: {
         reasons: args.reasons,
         spans,
         baseline,
+        notesDir,
         controls: args.controls,
         integrity,
       });
@@ -352,6 +383,8 @@ type ProbeContext = {
   sandbox: string;
   defaultTimeoutMs: number;
   spans: ProbeExecutionSpan[];
+  /** Where runner processes leave their notes for the report. */
+  notesDir: string;
 };
 
 type RunContext = ProbeContext & {
@@ -595,7 +628,12 @@ async function needsInRunControls(
  * failure (`broken`) rather than silently run in-process — production always
  * attaches a source (see `resolve.ts`); a missing one is a bug, never a verdict.
  */
-async function executeProbe(planned: PlannedProbe, role: ProbeRole, ctx: ProbeContext): Promise<ProbeProcessResult> {
+async function executeProbe(
+  planned: PlannedProbe,
+  role: ProbeRole,
+  ctx: ProbeContext,
+  share?: SharedCommandAccess,
+): Promise<ProbeProcessResult> {
   const timeoutMs = planned.probe.timeoutMs ?? ctx.defaultTimeoutMs;
   const startedAt = Date.now();
   const result: ProbeProcessResult = planned.source
@@ -605,15 +643,22 @@ async function executeProbe(planned: PlannedProbe, role: ProbeRole, ctx: ProbeCo
         probeName: planned.probe.name,
         sandboxPath: ctx.sandbox,
         timeoutMs,
+        notesPath: join(ctx.notesDir, `${crypto.randomUUID()}.json`),
+        share,
       })
     : { outcome: 'engine-failed', reason: 'resolved probe has no isolated runner source' };
+  if (result.waitingFor !== undefined) {
+    return result; // It has not run: nothing to record.
+  }
   ctx.spans.push({
     runIndex: ctx.runIndex,
     role,
-    feature: `${planned.feature.template}#${planned.feature.name}`,
+    feature: featureLabel(planned.feature),
     probe: planned.probe.name,
     startedAt,
     endedAt: Date.now(),
+    ...(result.notes ? { commands: result.notes.commands } : {}),
+    ...(result.notes?.reused ? { reused: result.notes.reused } : {}),
   });
   return result;
 }

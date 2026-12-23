@@ -1,10 +1,16 @@
-import type { Probe, ProbeDefinition, ProbeFeatureIdentity } from '@cyanprint/contracts';
+import { writeFileSync } from 'node:fs';
+import type { Probe, ProbeDefinition } from '@cyanprint/contracts';
 import { isProbeInapplicable } from '@cyanprint/contracts';
 import { builtInProbeDefinition } from './builtins';
 import { loadProbeDefinitionFile } from './load-probe';
-import { PROBE_RUNNER_SUBCOMMAND, RUNNER_EXIT } from './probe-runner-protocol';
+import {
+  PROBE_RUNNER_SUBCOMMAND,
+  RUNNER_EXIT,
+  type ProbeRunnerNotes,
+  type ProbeRunnerPayload,
+} from './probe-runner-protocol';
 import { createProbeRepo, ProbeRepoOpError } from './repo-helper';
-import type { ProbeSource } from './matrix';
+import { shareFirstCommand } from './shared-command';
 
 // Re-exported so the CLI entry can dispatch the compiled-binary re-entry point
 // through the same public `@cyanprint/core` surface it imports `runProbeRunner`
@@ -27,14 +33,6 @@ export { PROBE_RUNNER_SUBCOMMAND } from './probe-runner-protocol';
  * parent maps these to the five verdicts by probe kind; a group-kill (timeout) is
  * detected by the parent, not signalled here.
  */
-
-type ProbeRunnerPayload = {
-  source: ProbeSource;
-  feature: ProbeFeatureIdentity;
-  probeName: string;
-  sandboxPath: string;
-  timeoutMs: number;
-};
 
 /**
  * Slack past the probe's own timeout before the runner gives up on itself. The
@@ -114,12 +112,39 @@ export async function runProbeRunner(raw: string | undefined): Promise<number> {
   // that outer kill; an EXPLICIT per-command `timeoutMs` still fires and now takes
   // the command's whole subtree with it (see `runDetachedCommand`).
   let execTimeouts = 0;
-  const repo = createProbeRepo(payload.sandboxPath, {
+  const notes: ProbeRunnerNotes = { commands: [] };
+  const writeNotes = (): void => {
+    try {
+      if (payload.notesPath !== undefined) {
+        writeFileSync(payload.notesPath, JSON.stringify(notes), 'utf8');
+      }
+    } catch {
+      // Report detail only: failing to note it must never change what the probe concluded.
+    }
+  };
+  let repo = createProbeRepo(payload.sandboxPath, {
     detached: false,
     onExecTimeout: () => {
       execTimeouts += 1;
     },
   });
+  if (payload.share) {
+    repo = shareFirstCommand(repo, payload.share, payload.sandboxPath, {
+      reused: command => {
+        notes.reused = command;
+      },
+      defer: key => {
+        notes.waitingFor = key;
+        writeNotes();
+        process.exit(RUNNER_EXIT.waiting);
+      },
+    });
+  }
+  const { exec } = repo;
+  repo.exec = (command, opts) => {
+    notes.commands.push(command);
+    return exec(command, opts);
+  };
   // A command killed by its timeout reports a kill-artifact exit code, which a
   // probe cannot tell from the gate going red: a hung gate would grade a mutation
   // `caught`. Whatever the probe concluded, its evidence is tainted — report a
@@ -151,6 +176,8 @@ export async function runProbeRunner(raw: string | undefined): Promise<number> {
       console.error(error.stack);
     }
     return execTimeoutOr(RUNNER_EXIT.authorFailed);
+  } finally {
+    writeNotes();
   }
 }
 

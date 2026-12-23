@@ -7,6 +7,31 @@
  * literals that must be hand-synchronised.
  */
 
+import type { ProbeFeatureIdentity } from '@cyanprint/contracts';
+import type { ProbeSource } from './matrix';
+import type { ReusedCommand, SharedCommandAccess } from './shared-command';
+
+/** What the parent hands the runner, as JSON on argv — NEVER the environment, which probes inherit untouched. */
+export type ProbeRunnerPayload = {
+  source: ProbeSource;
+  feature: ProbeFeatureIdentity;
+  probeName: string;
+  sandboxPath: string;
+  timeoutMs: number;
+  /** File (outside the sandbox) the runner leaves its {@link ProbeRunnerNotes} in. */
+  notesPath?: string;
+  /** Present only for healthy probes that may share their first command. */
+  share?: SharedCommandAccess;
+};
+
+/** Facts for the report that no exit code can carry. They never influence a verdict. */
+export type ProbeRunnerNotes = {
+  /** Every command the probe gave `repo.exec`, in order. */
+  commands: string[];
+  reused?: ReusedCommand;
+  waitingFor?: string;
+};
+
 /**
  * The raw outcomes an isolated probe run can produce. The executor maps these to
  * the five verdicts by probe kind (baseline vs mutation).
@@ -31,6 +56,8 @@ export type ProbeOutcome = 'passed' | 'author-failed' | 'op-failed' | 'inapplica
  * - `13` engine-failed — the runner could not load/locate the probe (infra fault).
  * - `14` exec-timeout — the probe passed or failed an assertion after a `repo.exec`
  *   command was killed by its timeout; its exit code is not the gate's answer.
+ * - `15` waiting — the probe did nothing yet: its first command is already running for
+ *   another healthy probe (`shared-command.ts`). No outcome; the parent runs it again.
  */
 export const RUNNER_EXIT = {
   passed: 0,
@@ -39,6 +66,7 @@ export const RUNNER_EXIT = {
   authorFailed: 12,
   engineFailed: 13,
   execTimeout: 14,
+  waiting: 15,
 } as const;
 
 /**

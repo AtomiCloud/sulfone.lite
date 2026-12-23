@@ -1,4 +1,4 @@
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type { ProbeEndSweep, ProbeSweepFailure } from './controls';
 import {
   applyLeftovers,
@@ -8,11 +8,13 @@ import {
   treeId,
   type Leftovers,
   type LeftoverStore,
+  type TreeState,
 } from './leftovers';
 import { featureLabel, probeKey, type PlannedProbe } from './matrix';
-import { runPool } from './pool';
+import { runPool, type PoolPause, type PoolTask } from './pool';
 import type { ProbeProcessResult } from './probe-process';
 import { ProbeSetupError, type ProbeSandbox, type ProbeSandboxSource } from './sandbox';
+import { sharedCommandSettled, writeSharedStart, type SharedCommandAccess } from './shared-command';
 import { listing } from './tree-integrity';
 
 /**
@@ -42,15 +44,27 @@ export type HealthyGroup = {
   results: Map<string, ProbeProcessResult>;
   /** What the start pass left behind, or why that cannot be reproduced. */
   left?: Leftovers | { unknown: string };
+  /** How long the start pass took: the estimate for this feature's mutations and its sweep. */
+  durationMs?: number;
   /** `setup.post` failed while preparing this group's sandbox: none of its probes ran. */
   setupError?: ProbeSetupError;
 };
 
+type HealthyRole = 'baseline' | 'sweep';
+
 export type HealthyPassContext = {
   source: ProbeSandboxSource;
-  runProbe(planned: PlannedProbe, role: 'baseline' | 'sweep', sandbox: string): Promise<ProbeProcessResult>;
+  /** Let identical first commands on identical trees run once per pass (see `shared-command.ts`). */
+  shareCommands: boolean;
+  runProbe(
+    planned: PlannedProbe,
+    role: HealthyRole,
+    sandbox: string,
+    share?: SharedCommandAccess,
+  ): Promise<ProbeProcessResult>;
+  timeoutOf(planned: PlannedProbe): number;
   /** Called once per sandbox: disposes of it, or keeps and records it (`--keep-sandbox`). */
-  finish(sandbox: ProbeSandbox, kind: 'baseline' | 'sweep', feature: string, startedAt: number): Promise<void>;
+  finish(sandbox: ProbeSandbox, kind: HealthyRole, feature: string, startedAt: number): Promise<void>;
 };
 
 export type HealthySweep = Pick<ProbeEndSweep, 'ran' | 'skipped' | 'failures' | 'sequentialFrom'> & {
@@ -74,28 +88,105 @@ export function groupByFeature(baselines: PlannedProbe[]): HealthyGroup[] {
 }
 
 /** The start pass of one feature: a fresh sandbox, its probes in order, a record of what they left. */
-export async function runHealthyStart(group: HealthyGroup, ctx: HealthyPassContext): Promise<void> {
-  const startedAt = Date.now();
-  let sandbox;
-  try {
-    sandbox = await ctx.source.createRun();
-  } catch (error) {
-    if (!(error instanceof ProbeSetupError)) {
-      throw error;
+export function healthyStartTask(group: HealthyGroup, ctx: HealthyPassContext): PoolTask {
+  let sequence: ProbeSequence | undefined;
+  return {
+    run: async () => {
+      if (!sequence) {
+        const startedAt = Date.now();
+        try {
+          const sandbox = await ctx.source.createRun();
+          sequence = { group, role: 'baseline', sandbox, startedAt, tree: [], next: 0 };
+        } catch (error) {
+          if (!(error instanceof ProbeSetupError)) {
+            throw error;
+          }
+          group.setupError = error;
+          group.left = { unknown: error.message };
+          return undefined;
+        }
+      }
+      const { sandbox, startedAt } = sequence;
+      let pause: PoolPause | undefined;
+      try {
+        pause = await advance(sequence, ctx, (planned, result) => {
+          group.results.set(keyOf(planned), result);
+        });
+        if (!pause) {
+          group.left = await leftoversOf(sequence, ctx);
+        }
+      } finally {
+        if (!pause) {
+          group.durationMs = Date.now() - startedAt;
+          await ctx.finish(sandbox, 'baseline', group.feature, startedAt);
+        }
+      }
+      return pause;
+    },
+  };
+}
+
+/** One feature's probes, in order, in one sandbox — resumable, because a probe may have to wait. */
+type ProbeSequence = {
+  group: HealthyGroup;
+  role: HealthyRole;
+  sandbox: ProbeSandbox;
+  startedAt: number;
+  /** The leftovers the sandbox was given on top of the snapshot. */
+  tree: Leftovers;
+  /** The sandbox as its first probe found it. */
+  start?: TreeState;
+  share?: SharedCommandAccess;
+  next: number;
+};
+
+/** Slack past a probe's own timeout before a wait for somebody else's command is given up. */
+const SHARED_WAIT_SLACK_MS = 15_000;
+
+/** Run the remaining probes; a returned pause means the next one could not start yet. */
+async function advance(
+  sequence: ProbeSequence,
+  ctx: HealthyPassContext,
+  onResult: (planned: PlannedProbe, result: ProbeProcessResult) => Promise<void> | void,
+): Promise<PoolPause | undefined> {
+  const { group, role, sandbox, tree } = sequence;
+  if (!sequence.start) {
+    sequence.start = await readTreeState(sandbox.path);
+    // `setup.post` runs separately in every sandbox, so two of them are never provably the same.
+    if (ctx.shareCommands && !ctx.source.hasPostSetup) {
+      const shared = join(ctx.source.root, 'shared');
+      const startPath = join(shared, 'start', `${basename(sandbox.path)}.json`);
+      const start = { state: sequence.start, applied: tree, store: leftoverStore(ctx.source) };
+      if (await writeSharedStart(startPath, start)) {
+        // Per pass: the end sweep must run everything again.
+        sequence.share = { dir: join(shared, role), startPath, probe: '' };
+      }
     }
-    group.setupError = error;
-    group.left = { unknown: error.message };
-    return;
   }
-  try {
-    const start = await readTreeState(sandbox.path);
-    for (const planned of group.probes) {
-      group.results.set(keyOf(planned), await ctx.runProbe(planned, 'baseline', sandbox.path));
+  for (; sequence.next < group.probes.length; sequence.next += 1) {
+    const planned = group.probes[sequence.next] as PlannedProbe;
+    const { share } = sequence;
+    const probe = `${group.feature}/${planned.probe.name}`;
+    const result = await ctx.runProbe(planned, role, sandbox.path, share && { ...share, probe });
+    const key = result.waitingFor;
+    if (share && key !== undefined) {
+      const giveUpAt = Date.now() + ctx.timeoutOf(planned) + SHARED_WAIT_SLACK_MS;
+      return {
+        ready: async () => {
+          if (await sharedCommandSettled(share.dir, key)) {
+            return true;
+          }
+          if (Date.now() < giveUpAt) {
+            return false;
+          }
+          sequence.share = undefined;
+          return true;
+        },
+      };
     }
-    group.left = await leftoversOf(sandbox, start, [], ctx);
-  } finally {
-    await ctx.finish(sandbox, 'baseline', group.feature, startedAt);
+    await onResult(planned, result);
   }
+  return undefined;
 }
 
 export async function runHealthySweep(
@@ -134,32 +225,46 @@ export async function runHealthySweep(
     }
   };
 
-  const sweepInParallel = async (tree: Leftovers, index: number): Promise<void> => {
-    const group = groups[index] as HealthyGroup;
+  const openInPredictedTree = async (group: HealthyGroup, tree: Leftovers): Promise<ProbeSequence | undefined> => {
     const startedAt = Date.now();
-    let sandbox: ProbeSandbox;
+    let sandbox;
     try {
       sandbox = await ctx.source.createRun();
     } catch (error) {
       skipped ??= messageOf(error);
-      return;
+      return undefined;
     }
-    let reason: string | undefined;
     try {
-      let start;
-      try {
-        await applyLeftovers(sandbox.path, tree, blobsOf(ctx.source));
-        start = await readTreeState(sandbox.path);
-      } catch (error) {
-        unreproducible ??= `the used tree could not be reproduced: ${messageOf(error)}`;
-        return;
-      }
-      for (const planned of group.probes) {
-        await judge(group, planned, await ctx.runProbe(planned, 'sweep', sandbox.path), tree.length === 0);
-      }
-      if (index + 1 < groups.length) {
+      await applyLeftovers(sandbox.path, tree, blobsOf(ctx.source));
+    } catch (error) {
+      unreproducible ??= `the used tree could not be reproduced: ${messageOf(error)}`;
+      await ctx.finish(sandbox, 'sweep', group.feature, startedAt);
+      return undefined;
+    }
+    return { group, role: 'sweep', sandbox, startedAt, tree, next: 0 };
+  };
+
+  const sweepTask = (tree: Leftovers, index: number): PoolTask => {
+    const group = groups[index] as HealthyGroup;
+    let sequence: ProbeSequence | undefined;
+    return {
+      estimateMs: () => group.durationMs,
+      run: async () => {
+        sequence ??= await openInPredictedTree(group, tree);
+        return sequence && sweepInParallel(sequence, index);
+      },
+    };
+  };
+
+  const sweepInParallel = async (sequence: ProbeSequence, index: number): Promise<PoolPause | undefined> => {
+    const { group, sandbox, startedAt, tree } = sequence;
+    let reason: string | undefined;
+    let pause: PoolPause | undefined;
+    try {
+      pause = await advance(sequence, ctx, (planned, result) => judge(group, planned, result, tree.length === 0));
+      if (!pause && index + 1 < groups.length) {
         const next = trees[index + 1];
-        const left = await leftoversOf(sandbox, start, tree, ctx);
+        const left = await leftoversOf(sequence, ctx);
         reason = !next
           ? firstUnknown
           : 'unknown' in left
@@ -169,12 +274,15 @@ export async function runHealthySweep(
               : `${group.feature} left something else behind than on the untouched repo: ${difference(next, left)}`;
       }
     } finally {
-      if (reason === undefined) {
+      if (pause) {
+        // Nothing to clean up: the sandbox is still waiting for its next probe.
+      } else if (reason === undefined) {
         await ctx.finish(sandbox, 'sweep', group.feature, startedAt);
       } else {
         unpredicted.set(index, { sandbox, startedAt, reason });
       }
     }
+    return pause;
   };
 
   /** The features from `from` on, one after another in one sandbox: exactly the old sweep. */
@@ -188,10 +296,7 @@ export async function runHealthySweep(
 
   let sequentialFrom: HealthySweep['sequentialFrom'];
   try {
-    await runPool(
-      trees.map((tree, index) => ({ run: () => sweepInParallel(tree, index) })),
-      parallelism,
-    );
+    await runPool(trees.map(sweepTask), parallelism);
     if (skipped === undefined && unreproducible !== undefined) {
       sequentialFrom = { feature: (groups[0] as HealthyGroup).feature, reason: unreproducible };
       const startedAt = Date.now();
@@ -257,13 +362,16 @@ async function passesAlone(group: HealthyGroup, planned: PlannedProbe, ctx: Heal
 }
 
 async function leftoversOf(
-  sandbox: ProbeSandbox,
-  start: Awaited<ReturnType<typeof readTreeState>>,
-  applied: Leftovers,
+  { sandbox, start, tree }: ProbeSequence,
   ctx: HealthyPassContext,
 ): Promise<Leftovers | { unknown: string }> {
   try {
-    return await captureLeftovers({ root: sandbox.path, start, applied, store: leftoverStore(ctx.source) });
+    return await captureLeftovers({
+      root: sandbox.path,
+      start: start as TreeState,
+      applied: tree,
+      store: leftoverStore(ctx.source),
+    });
   } catch (error) {
     // Whatever cannot be described exactly is never guessed at: the sweep keeps the real sandbox instead.
     return { unknown: messageOf(error) };

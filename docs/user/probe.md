@@ -38,7 +38,27 @@ cyanprint probe --template ./my-template --update-manifest
 - **Explicit-source mode** (`--probes` + `--features`): both inputs are yours; features match the source's `probes/<name>.ts` directly. The run asserts nothing about any template's declared promises, so the manifest gate is skipped. `--features` is a JSON array of `{"template":"owner/name","name":"feature"}` identities (bare names allowed when the probe source is a template dir).
 - `--feature` / `--probe` select subsets (a selected mutation implicitly includes its feature's baselines). Selection output is labelled `selection` — it is a debug view, never matrix results; verdict parity between the two entry points is defined over full matrices only.
 - `--parallel <n>` bounds concurrent matrix runs; `--timeout <seconds>` sets the default per-probe timeout (`setup.pre`/`setup.post` commands have their own, longer timeout: 10 minutes, or `--timeout` when that is longer); `--keep-sandbox` retains the snapshot and per-run sandboxes (paths printed); `--report <file>` / `--json` emit the machine-readable run report.
-- Exit code 1 on any `missed` or `broken` verdict, or any hard error.
+- `--controls <mode>` picks how a `caught` verdict is shown to be the sabotage's doing (see below). Exit code 1 on any `missed` or `broken` verdict, an `untrusted` ledger, or any hard error.
+
+### Controls
+
+A red gate only counts as `caught` if nothing else can have turned it red.
+
+| `--controls`     | After each mutation                                                          | After the last mutation |
+| ---------------- | ---------------------------------------------------------------------------- | ----------------------- |
+| `full` (default) | every other feature's healthy probes run on the sabotaged tree               | —                       |
+| `hash-sweep`     | the same, but only if the mutation did not restore its sandbox byte for byte | end sweep               |
+| `sweep-only`     | nothing                                                                      | end sweep               |
+
+The **end sweep** runs every healthy probe once more. If one is red then, the machine or the tree changed under the matrix: the report's `controls.ledger` becomes `untrusted` and no verdict of that run may be relied on.
+
+In the two sweep modes the healthy probes run feature by feature in parallel, each feature in its own sandbox. The sweep still shows that no gate breaks in a tree the gates before it have used: every feature starts from the repo plus everything the earlier features left behind, and the engine checks afterwards that this was exactly the tree they leave. Where it was not, or where leftovers cannot be copied (a file naming its own sandbox path, a socket, random content), the remaining features run one after another in one sandbox and `controls.endSweep.sequentialFrom` says from where and why.
+
+When several healthy probes of one pass open with the same command on the same tree in the same environment, it runs once and the others reuse its result and the files it left. Only a green first command that kept to its sandbox, as far as the engine can tell, qualifies, and the sweep never reuses a result from before the mutations. The price is fewer attempts at a flaky command; `--rerun-shared-commands` runs every one.
+
+### Report details
+
+Next to the verdicts, `details` in `--report`/`--json` carries timings (`setupMs`, `endSweepMs`, and every run of every probe) and what each proof rests on: a hash of the probe's code with its local imports, the commands it ran, the git tree of the probed repo, and a hash of `PATH`. It does not say which files a command read — the engine cannot know that, so treat every proof as covering the whole tree.
 
 ## Test-flow probe tier
 

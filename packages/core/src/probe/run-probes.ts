@@ -4,6 +4,7 @@ import type { ProbeControlsRecord } from './controls';
 import { executeProbeMatrix, type ProbeExecutionOptions, type ProbeRunRecord } from './executor';
 import { buildProbeRunReport } from './manifest';
 import type { ResolvedFeatureProbes } from './matrix';
+import type { ProbeRunDetails } from './run-details';
 import { resolveProbesForTemplate, resolveProbesFromSource, type ProbeOverrideInput } from './resolve';
 
 /**
@@ -43,6 +44,7 @@ export type ProbeMatrixRunResult = {
   snapshotPath?: string;
   /** How mutations were validated, and whether the ledger may be trusted. */
   controls: ProbeControlsRecord;
+  details: ProbeRunDetails;
 };
 
 /**
@@ -94,6 +96,7 @@ export async function runProbeMatrix(args: {
     runs: execution.runs,
     snapshotPath: execution.snapshotPath,
     controls: execution.controls,
+    details: execution.details,
   };
 }
 
