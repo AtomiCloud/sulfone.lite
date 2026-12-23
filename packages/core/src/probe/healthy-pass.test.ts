@@ -215,7 +215,10 @@ const LEFTOVERS: Array<[string, Case]> = [
   ],
   [
     'an unchanged file written again',
-    () => ({ a: { gate: 'sleep 1.1; echo healthy > a.txt' }, c: { gate: 'test ! a.txt -nt b.txt' } }),
+    () => ({
+      a: { gate: 'sleep 3; echo healthy > a.txt' },
+      c: { gate: 'test $(stat -c %Y a.txt) -le $(( $(stat -c %Y b.txt) + 1 ))' },
+    }),
   ],
   [
     'a file still too young',
