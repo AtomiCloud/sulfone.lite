@@ -460,3 +460,45 @@ describe.skipIf(process.getuid?.() !== 0)('as root, healthy probes side by side 
     expect(wrapped - plain).toBeLessThan(250);
   }, 60_000);
 });
+
+describe.each(['one-by-one', 'safe', 'fast'] as const)(
+  'the end sweep, %s: a healthy probe that does not apply',
+  mode => {
+    const inapplicableIf = (condition: string) =>
+      `if (${condition}) throw Object.assign(new Error('n/a'), { cyanprintProbeInapplicable: true });`;
+
+    test('is a fault when it did apply before the mutations', async () => {
+      const result = await run(mode, out => ({
+        a: {
+          baseline: `const seen = await repo.exec('test -e ${out}/gone'); ${inapplicableIf('seen.exitCode === 0')} await repo.exec('touch ${out}/ready');`,
+          // Only once the healthy probe of `a` had its first turn.
+          mutation: `await repo.exec('for i in $(seq 200); do test -e ${out}/ready && break; sleep .1; done; touch ${out}/gone'); ${sabotage('a')}`,
+        },
+      }));
+
+      expect(result.controls.ledger).toBe('untrusted');
+      expect(result.sweepFailures).toEqual(['a']);
+      expect(result.controls.untrustedReason).toContain('no longer applies: n/a');
+    }, 60_000);
+
+    test('is no fault when it never applied', async () => {
+      const result = await run(mode, () => ({ a: { baseline: inapplicableIf('true') } }));
+
+      expect(result.green[0]).toBe('invalid');
+      expect(result.controls).toMatchObject({ ledger: 'trusted', endSweep: { ran: true, failures: [] } });
+    }, 60_000);
+  },
+);
+
+// With `setup.post` every mode is the default one.
+test('the end sweep: a probe without a first outcome lost nothing', async () => {
+  const result = await run('one-by-one', () => ({
+    a: {
+      extra: `setup: { post: ['case $PWD in *run-1) exit 3;; esac'] },`,
+      baseline: `throw Object.assign(new Error('n/a'), { cyanprintProbeInapplicable: true });`,
+    },
+  }));
+
+  expect(result.green[0]).toBe('broken');
+  expect(result.controls.endSweep).toMatchObject({ ran: true, failures: [] });
+}, 60_000);
