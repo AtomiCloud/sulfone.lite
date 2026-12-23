@@ -24,7 +24,8 @@ import { gitTextOrUndefined } from './sandbox';
  * already run in (see `healthy-pass.ts`).
  *
  * "The same tree" means the same paths, kinds, modes and bytes. Timestamps are not
- * part of it: every sandbox is a fresh copy, so they never matched between two runs.
+ * part of it (every sandbox is a fresh copy, so they never matched between two runs),
+ * and neither are extended attributes and ACLs.
  */
 
 /** One path's stat, enough to know later that nobody touched it: a write always moves `ctime`. */

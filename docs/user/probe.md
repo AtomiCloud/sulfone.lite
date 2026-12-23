@@ -56,9 +56,7 @@ The **end sweep** runs every healthy probe once more. If one is red then, the ma
 
 In the two sweep modes the healthy probes run feature by feature in parallel, each feature in its own sandbox. The sweep still shows that no gate breaks in a tree the gates before it have used: every feature starts from the repo plus everything the earlier features left behind, and the engine checks afterwards that this was exactly the tree they leave. Where it was not, or where leftovers cannot be copied (a file naming its own sandbox path, a socket or hard link, random content, any repo with `setup.post`), the remaining features run one after another in one sandbox and `controls.endSweep.sequentialFrom` says from where and why.
 
-What a gate leaves outside its sandbox (`/tmp`, a home directory cache, a daemon) is not part of this: parallel features may meet it in any order.
-
-`--share-commands` saves more time in the sweep modes: when several healthy probes of one pass open with the same command on the same tree, in the same environment and with the same time limit, it runs once and the others reuse its result and the files it left. Only a green command that kept to its sandbox, as far as the engine can tell, qualifies, and the sweep never reuses a result from before the mutations. It is off by default because it does give something up: a second run that would have failed over something the first silently did outside the sandbox is not made, and a flaky command gets one attempt per pass instead of one per feature.
+What a gate leaves outside its sandbox (`/tmp`, a home directory cache, a daemon) is not part of this: parallel features may meet it in any order. Neither are timestamps, extended attributes and ACLs of what it leaves inside.
 
 ### Report details
 

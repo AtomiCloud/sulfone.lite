@@ -2,7 +2,6 @@ import type { ProbeFeatureIdentity } from '@cyanprint/contracts';
 import { sha256 } from '../util';
 import { featureLabel, type ProbeSource, type ResolvedFeatureProbes } from './matrix';
 import { identifyProbeCode, type ProbeCode } from './probe-code';
-import type { ReusedCommand } from './shared-command';
 
 /** `control`: a healthy probe on a sabotaged tree. `sweep`: a healthy probe again, after the last mutation. */
 export type ProbeRole = 'baseline' | 'mutation' | 'control' | 'sweep';
@@ -17,8 +16,6 @@ export type ProbeExecutionSpan = {
   endedAt: number;
   /** Commands the probe ran; absent when it was killed. */
   commands?: string[];
-  /** Its first command's result came from another healthy probe of the same pass. */
-  reused?: ReusedCommand;
 };
 
 /**
@@ -54,7 +51,6 @@ export type ProbeRunDetails = {
         startedMs: number;
         durationMs: number;
         commands?: string[];
-        reused?: ReusedCommand;
       }>;
     }
   >;
@@ -107,7 +103,6 @@ export async function buildRunDetails(args: {
             startedMs: span.startedAt - args.startedAt,
             durationMs: span.endedAt - span.startedAt,
             ...(span.commands ? { commands: span.commands } : {}),
-            ...(span.reused ? { reused: span.reused } : {}),
           })),
       };
     }),

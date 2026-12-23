@@ -372,10 +372,6 @@ const PROBE_OPTIONS: CliOptionSpec[] = [
     description: 'mutation validation: full (default), hash-sweep (fingerprint guard), or sweep-only',
   },
   { flag: 'parallel', value: '<n>', description: 'run up to N matrix runs concurrently' },
-  {
-    flag: 'share-commands',
-    description: 'hash-sweep/sweep-only: healthy probes that open with the same command on the same tree run it once',
-  },
   { flag: 'timeout', value: '<seconds>', description: 'default per-probe timeout in seconds' },
   { flag: 'update-manifest', description: 'generate/regenerate the committed probes.yaml (requires --template)' },
   { flag: 'report', value: '<file>', description: 'write JSON report to a file' },

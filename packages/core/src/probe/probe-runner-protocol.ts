@@ -9,7 +9,6 @@
 
 import type { ProbeFeatureIdentity } from '@cyanprint/contracts';
 import type { ProbeSource } from './matrix';
-import type { ReusedCommand, SharedCommandAccess } from './shared-command';
 
 /** What the parent hands the runner, as JSON on argv — NEVER the environment, which probes inherit untouched. */
 export type ProbeRunnerPayload = {
@@ -20,15 +19,12 @@ export type ProbeRunnerPayload = {
   timeoutMs: number;
   /** File (outside the sandbox) the runner leaves its {@link ProbeRunnerNotes} in. */
   notesPath?: string;
-  /** Present only for healthy probes that may share their first command. */
-  share?: SharedCommandAccess;
 };
 
 /** Facts for the report that no exit code can carry. They never influence a verdict. */
 export type ProbeRunnerNotes = {
   /** Every command the probe gave `repo.exec`, in order. */
   commands: string[];
-  reused?: ReusedCommand;
 };
 
 /**

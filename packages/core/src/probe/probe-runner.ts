@@ -10,7 +10,6 @@ import {
   type ProbeRunnerPayload,
 } from './probe-runner-protocol';
 import { createProbeRepo, ProbeRepoOpError } from './repo-helper';
-import { shareFirstCommand } from './shared-command';
 
 // Re-exported so the CLI entry can dispatch the compiled-binary re-entry point
 // through the same public `@cyanprint/core` surface it imports `runProbeRunner`
@@ -122,17 +121,12 @@ export async function runProbeRunner(raw: string | undefined): Promise<number> {
       // Report detail only: failing to note it must never change what the probe concluded.
     }
   };
-  let repo = createProbeRepo(payload.sandboxPath, {
+  const repo = createProbeRepo(payload.sandboxPath, {
     detached: false,
     onExecTimeout: () => {
       execTimeouts += 1;
     },
   });
-  if (payload.share) {
-    repo = shareFirstCommand(repo, payload.share, payload, command => {
-      notes.reused = command;
-    });
-  }
   const { exec } = repo;
   repo.exec = (command, opts) => {
     notes.commands.push(command);

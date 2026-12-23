@@ -36,7 +36,6 @@ import {
   type HealthyPassContext,
 } from './healthy-pass';
 import { runPool, type PoolTask } from './pool';
-import type { SharedCommandAccess } from './shared-command';
 import { captureTreeIntegrity, describeTreeIntegrityDifference, type TreeIntegrity } from './tree-integrity';
 
 /** Engine default per-probe timeout (FR10); per-probe `timeoutMs` overrides it. */
@@ -76,11 +75,6 @@ export type ProbeExecutionOptions = {
   sandboxRoot?: string;
   /** How mutations are validated (default `full`); see {@link ProbeControlsMode}. */
   controls?: ProbeControlsMode;
-  /**
-   * Let healthy probes that open with the same command on the same tree run it once per
-   * pass (default false; no effect in `full`). See `shared-command.ts` for what that gives up.
-   */
-  shareCommands?: boolean;
 };
 
 export type ProbeRunRecord = {
@@ -216,14 +210,14 @@ export async function executeProbeMatrix(args: {
       const groups = groupByFeature(runs.flatMap(run => (run.kind === 'baseline' ? run.baselines : [])));
       const healthy: HealthyPassContext = {
         source,
-        shareCommands: options.shareCommands ?? false,
-        runProbe: (planned, role, sandbox, share) =>
-          executeProbe(
-            planned,
-            role,
-            { runIndex: role === 'sweep' ? runs.length : 0, sandbox, defaultTimeoutMs, spans, notesDir },
-            share,
-          ),
+        runProbe: (planned, role, sandbox) =>
+          executeProbe(planned, role, {
+            runIndex: role === 'sweep' ? runs.length : 0,
+            sandbox,
+            defaultTimeoutMs,
+            spans,
+            notesDir,
+          }),
         finish: async (sandbox, kind, feature, startedAt) => {
           runRecords.push({
             runIndex: kind === 'sweep' ? runs.length : 0,
@@ -636,12 +630,7 @@ async function needsInRunControls(
  * failure (`broken`) rather than silently run in-process — production always
  * attaches a source (see `resolve.ts`); a missing one is a bug, never a verdict.
  */
-async function executeProbe(
-  planned: PlannedProbe,
-  role: ProbeRole,
-  ctx: ProbeContext,
-  share?: SharedCommandAccess,
-): Promise<ProbeProcessResult> {
+async function executeProbe(planned: PlannedProbe, role: ProbeRole, ctx: ProbeContext): Promise<ProbeProcessResult> {
   const timeoutMs = planned.probe.timeoutMs ?? ctx.defaultTimeoutMs;
   const startedAt = Date.now();
   const result: ProbeProcessResult = planned.source
@@ -652,7 +641,6 @@ async function executeProbe(
         sandboxPath: ctx.sandbox,
         timeoutMs,
         notesPath: join(ctx.notesDir, `${crypto.randomUUID()}.json`),
-        share,
       })
     : { outcome: 'engine-failed', reason: 'resolved probe has no isolated runner source' };
   ctx.spans.push({
@@ -663,7 +651,6 @@ async function executeProbe(
     startedAt,
     endedAt: Date.now(),
     ...(result.notes ? { commands: result.notes.commands } : {}),
-    ...(result.notes?.reused ? { reused: result.notes.reused } : {}),
   });
   return result;
 }

@@ -65,10 +65,7 @@ async function sweep(features: Record<string, Feature>, options: ProbeExecutionO
   const verdicts = names.flatMap(name =>
     ['green', 'red'].map(probe => execution.verdicts.get(probeKey({ template: 'local/tpl', name }, probe))),
   );
-  const reused = execution.details.probes.flatMap(probe =>
-    probe.runs.flatMap(run => (run.reused ? [`${run.role} ${probe.name}`] : [])),
-  );
-  return { ...execution, verdicts, reused, endSweep: execution.controls.endSweep };
+  return { ...execution, verdicts, endSweep: execution.controls.endSweep };
 }
 
 const ALL_GOOD = ['proven', 'caught', 'proven', 'caught', 'proven', 'caught'] as const;
@@ -272,73 +269,6 @@ describe('healthy probes run in parallel, feature by feature', () => {
     expect(run.verdicts).toEqual(Array(6).fill('broken'));
     expect(run.endSweep).toMatchObject({ ran: false });
     expect(run.controls.ledger).toBe('untrusted');
-  }, 60_000);
-});
-
-describe('shareCommands: identical first commands run once per pass', () => {
-  const SHARE = { shareCommands: true };
-  const SAME = 'cat a.txt b.txt > joined && sleep 0.5 && echo done';
-
-  test('the result and what the command left are reproduced, separately for the start and the sweep', async () => {
-    const reader = `const r = await repo.exec(${JSON.stringify(SAME)});
-      if (!r.stdout.includes('done') || !(await repo.read('joined')).includes('healthy')) throw new Error('not reproduced');`;
-    const run = await sweep({ a: { baseline: reader }, b: { baseline: reader } }, SHARE);
-
-    expect(run.verdicts).toEqual([...ALL_GOOD]);
-    // In the sweep `b` meets the tree `a` left: not the same tree, so not the same command.
-    expect(run.reused).toHaveLength(1);
-    expect(run.reused[0]).toStartWith('baseline');
-  }, 60_000);
-
-  test('a command that leaves nothing is shared in both passes', async () => {
-    const run = await sweep({ a: { gate: 'sleep 0.5' }, b: { gate: 'sleep 0.5' } }, SHARE);
-
-    expect(run.reused.map(entry => entry.split(' ')[0]).sort()).toEqual(['baseline', 'sweep']);
-  }, 60_000);
-
-  test('is off by default', async () => {
-    const run = await sweep({ a: { gate: 'sleep 0.5' }, b: { gate: 'sleep 0.5' } });
-
-    expect(run.verdicts).toEqual([...ALL_GOOD]);
-    expect(run.reused).toEqual([]);
-  }, 60_000);
-
-  test.each([
-    ['is red', 'false'],
-    ['names a new path outside the sandbox', 'mktemp -d'],
-    ['leaves a process running', '(sleep 3) >/dev/null 2>&1 & true'],
-    ['works through a daemon', 'true || docker ps'],
-  ])(
-    'a command that %s is never shared',
-    async (_label, gate) => {
-      expect((await sweep({ a: { gate }, b: { gate } }, SHARE)).reused).toEqual([]);
-    },
-    60_000,
-  );
-
-  test('a result is not reused when running it would have exceeded the time limit', async () => {
-    const gate = 'sleep 1.8';
-    const slow = `await Bun.sleep(1300); ${runGate(gate, 'r.exitCode !== 0')}`;
-    const run = await sweep({ a: { gate }, b: { baseline: slow } }, { ...SHARE, timeoutMs: 2_800 });
-
-    expect(run.verdicts[2]).toBe('broken');
-    expect(run.reused).toEqual([]);
-  }, 60_000);
-
-  test('neither a changed tree nor a changed environment counts as the same start', async () => {
-    const changedTree = `await repo.write('new', 'x'); ${runGate('sleep 0.3', 'r.exitCode !== 0')}`;
-    const changedEnvironment = `process.env.CHANGED = 'x'; ${runGate('sleep 0.3', 'r.exitCode !== 0')}`;
-    const run = await sweep(
-      {
-        a: { gate: 'sleep 0.3' },
-        b: { baseline: changedTree },
-        c: { baseline: changedEnvironment },
-      },
-      SHARE,
-    );
-
-    expect(run.verdicts).toEqual([...ALL_GOOD]);
-    expect(run.reused).toEqual([]);
   }, 60_000);
 });
 

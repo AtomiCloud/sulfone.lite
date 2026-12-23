@@ -1,4 +1,4 @@
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import type { ProbeEndSweep, ProbeSweepFailure } from './controls';
 import {
   applyLeftovers,
@@ -15,7 +15,6 @@ import { featureLabel, probeKey, type PlannedProbe } from './matrix';
 import { runPool } from './pool';
 import type { ProbeProcessResult } from './probe-process';
 import { ProbeSetupError, type ProbeSandbox, type ProbeSandboxSource } from './sandbox';
-import { writeSharedStart, type SharedCommandAccess } from './shared-command';
 import { listing } from './tree-integrity';
 
 /**
@@ -57,14 +56,7 @@ type HealthyRole = 'baseline' | 'sweep';
 
 export type HealthyPassContext = {
   source: ProbeSandboxSource;
-  /** Let identical first commands on identical trees run once per pass (see `shared-command.ts`). */
-  shareCommands: boolean;
-  runProbe(
-    planned: PlannedProbe,
-    role: HealthyRole,
-    sandbox: string,
-    share?: SharedCommandAccess,
-  ): Promise<ProbeProcessResult>;
+  runProbe(planned: PlannedProbe, role: HealthyRole, sandbox: string): Promise<ProbeProcessResult>;
   /** Called once per sandbox: disposes of it, or keeps and records it (`--keep-sandbox`). */
   finish(sandbox: ProbeSandbox, kind: HealthyRole, feature: string, startedAt: number): Promise<void>;
 };
@@ -132,18 +124,8 @@ async function runGroup(
       unknown = messageOf(error);
     }
   }
-  let share: Omit<SharedCommandAccess, 'probe'> | undefined;
-  if (ctx.shareCommands && start) {
-    const shared = join(ctx.source.root, 'shared');
-    const startPath = join(shared, 'start', `${basename(sandbox.path)}.json`);
-    if (await writeSharedStart(startPath, { state: start, applied: tree, store })) {
-      // Per pass: the end sweep must run everything again.
-      share = { dir: join(shared, role), startPath };
-    }
-  }
   for (const planned of group.probes) {
-    const probe = `${group.feature}/${planned.probe.name}`;
-    await onResult(planned, await ctx.runProbe(planned, role, sandbox.path, share && { ...share, probe }));
+    await onResult(planned, await ctx.runProbe(planned, role, sandbox.path));
   }
   if (!start) {
     return { unknown: unknown ?? 'its sandbox could not be read' };
