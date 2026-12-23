@@ -239,6 +239,12 @@ async function executeEndSweep(args: {
   runRecords: ProbeRunRecord[];
   baseline: BaselineLedger;
 }): Promise<ProbeEndSweep> {
+  // Without a first outcome (its `setup.post` failed) nothing is known, so nothing was lost.
+  const appliedBefore = ({ feature, probe }: PlannedProbe): boolean => {
+    const { outcomes } = args.baseline;
+    const key = probeKey(feature, probe.name);
+    return outcomes.has(key) && outcomes.get(key) !== 'inapplicable';
+  };
   const runIndex = args.runs.length;
   const baselines = args.runs.flatMap(run => (run.kind === 'baseline' ? run.baselines : []));
   if (baselines.length === 0 || !args.runs.some(run => run.kind === 'mutation')) {
@@ -261,10 +267,7 @@ async function executeEndSweep(args: {
           probe: planned.probe.name,
           reason: result.reason ?? result.outcome,
         });
-      } else if (
-        result.outcome === 'inapplicable' &&
-        args.baseline.outcomes.get(probeKey(planned.feature, planned.probe.name)) !== 'inapplicable'
-      ) {
+      } else if (result.outcome === 'inapplicable' && appliedBefore(planned)) {
         failures.push({
           feature: featureLabel(planned.feature),
           probe: planned.probe.name,

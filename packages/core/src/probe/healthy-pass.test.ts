@@ -489,3 +489,16 @@ describe.each(['one-by-one', 'safe', 'fast'] as const)(
     }, 60_000);
   },
 );
+
+// With `setup.post` every mode is the default one.
+test('the end sweep: a probe without a first outcome lost nothing', async () => {
+  const result = await run('one-by-one', () => ({
+    a: {
+      extra: `setup: { post: ['case $PWD in *run-1) exit 3;; esac'] },`,
+      baseline: `throw Object.assign(new Error('n/a'), { cyanprintProbeInapplicable: true });`,
+    },
+  }));
+
+  expect(result.green[0]).toBe('broken');
+  expect(result.controls.endSweep).toMatchObject({ ran: true, failures: [] });
+}, 60_000);
