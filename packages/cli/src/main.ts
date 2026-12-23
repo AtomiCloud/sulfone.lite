@@ -373,9 +373,8 @@ const PROBE_OPTIONS: CliOptionSpec[] = [
   },
   { flag: 'parallel', value: '<n>', description: 'run up to N matrix runs concurrently' },
   {
-    flag: 'rerun-shared-commands',
-    description:
-      'hash-sweep/sweep-only: run a command again even if another healthy probe just ran it on the same tree',
+    flag: 'share-commands',
+    description: 'hash-sweep/sweep-only: healthy probes that open with the same command on the same tree run it once',
   },
   { flag: 'timeout', value: '<seconds>', description: 'default per-probe timeout in seconds' },
   { flag: 'update-manifest', description: 'generate/regenerate the committed probes.yaml (requires --template)' },

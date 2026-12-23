@@ -17,36 +17,6 @@ describe('runPool', () => {
     expect(order).toEqual(['unknown', 'long', 'short', 'late']);
   });
 
-  test('a paused task gives its slot to others and runs again when ready', async () => {
-    const order: string[] = [];
-    let done = false;
-    let paused = false;
-
-    await runPool(
-      [
-        {
-          run: async () => {
-            order.push('waiter');
-            if (!paused) {
-              paused = true;
-              return { ready: async () => done };
-            }
-            return undefined;
-          },
-        },
-        {
-          run: async () => {
-            order.push('worker');
-            done = true;
-          },
-        },
-      ],
-      1,
-    );
-
-    expect(order).toEqual(['waiter', 'worker', 'waiter']);
-  });
-
   test('settles every task before it reports the first failure', async () => {
     let finished = false;
     const tasks = [

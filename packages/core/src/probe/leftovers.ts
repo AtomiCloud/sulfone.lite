@@ -28,7 +28,7 @@ import { gitTextOrUndefined } from './sandbox';
  */
 
 /** One path's stat, enough to know later that nobody touched it: a write always moves `ctime`. */
-type PathStat = { kind: 'file' | 'directory' | 'symlink' | 'other'; mode: number; stamp: string };
+type PathStat = { kind: 'file' | 'directory' | 'symlink' | 'other'; mode: number; links: number; stamp: string };
 export type TreeState = Map<string, PathStat>;
 
 /** How one path of a sandbox differs from the sealed snapshot the sandbox was forked from. */
@@ -46,11 +46,6 @@ export type LeftoverStore = {
   snapshotPath: string;
   /** Directory the leftover file contents are kept in, by content hash. */
   blobs: string;
-  /**
-   * False when `setup.post` ran in the sandboxes: a touched file is then reported even
-   * if it equals the snapshot, because the snapshot is not what the probes started from.
-   */
-  snapshotIsStart: boolean;
 };
 
 /** Leftovers too odd or too big to reproduce; the caller must keep using the real sandbox. */
@@ -64,6 +59,7 @@ export class UncapturableLeftoversError extends Error {
 const MAX_LEFTOVERS = 5_000;
 const MAX_LEFTOVER_BYTES = 64 * 1024 * 1024;
 const GIT_INDEX = '.git/index';
+const ROOT = '.';
 
 export async function readTreeState(root: string): Promise<TreeState> {
   const state: TreeState = new Map();
@@ -83,6 +79,7 @@ export async function readTreeState(root: string): Promise<TreeState> {
         state.set(path, {
           kind,
           mode: Number(stat.mode & 0o7777n),
+          links: kind === 'directory' ? 1 : Number(stat.nlink),
           // A directory's own times move whenever an entry comes or goes; its entries are compared directly.
           stamp: kind === 'directory' ? '' : `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
         });
@@ -93,6 +90,7 @@ export async function readTreeState(root: string): Promise<TreeState> {
     );
   };
   await walk('');
+  state.set(ROOT, { kind: 'directory', mode: (await lstat(root)).mode & 0o7777, links: 1, stamp: '' });
   return state;
 }
 
@@ -128,6 +126,12 @@ export async function captureLeftovers(args: {
       }
       continue;
     }
+    if (path === ROOT) {
+      throw new UncapturableLeftoversError('the mode of the repo directory itself changed');
+    }
+    if (stat.links > 1) {
+      throw new UncapturableLeftoversError(`${path} is a hard link`);
+    }
     if (stat.kind === 'other') {
       throw new UncapturableLeftoversError(`${path} is a socket, pipe or device`);
     }
@@ -140,10 +144,7 @@ export async function captureLeftovers(args: {
     if (stat.kind === 'symlink') {
       const target = await readlink(join(root, path));
       refuseSandboxPath(root, path, Buffer.from(target));
-      if (
-        !store.snapshotIsStart ||
-        (await readlink(join(store.snapshotPath, path)).catch(() => undefined)) !== target
-      ) {
+      if ((await readlink(join(store.snapshotPath, path)).catch(() => undefined)) !== target) {
         add({ path, kind: 'symlink', target });
       }
       continue;
@@ -168,12 +169,7 @@ export async function captureLeftovers(args: {
     }
     const applied = appliedByPath.get(path);
     // An applied path the snapshot never had, deleted again, is back to the start: no leftover.
-    if (
-      !applied ||
-      applied.kind === 'removed' ||
-      !store.snapshotIsStart ||
-      (await pathExists(join(store.snapshotPath, path)))
-    ) {
+    if (!applied || applied.kind === 'removed' || (await pathExists(join(store.snapshotPath, path)))) {
       add({ path, kind: 'removed' });
     }
   }
@@ -213,10 +209,19 @@ export async function applyLeftovers(root: string, leftovers: Leftovers, blobs: 
   }
 }
 
-/** The tree after `later` ran in a tree that already held `earlier`: the last writer of a path wins. */
+/**
+ * The tree to expect after `later` ran in a tree that already held `earlier`: the last
+ * writer of a path wins. A file both leave with the same bytes keeps its first mode —
+ * rewriting a file in place does not change it, and an installer that finds its file
+ * already there leaves it alone. Only a prediction: the sweep checks the real tree.
+ */
 export function composeLeftovers(earlier: Leftovers, later: Leftovers): Leftovers {
   const byPath = new Map(earlier.map(entry => [entry.path, entry]));
   for (const entry of later) {
+    const before = byPath.get(entry.path);
+    if (before?.kind === 'file' && entry.kind === 'file' && before.hash === entry.hash) {
+      continue;
+    }
     byPath.set(entry.path, entry);
     if (entry.kind !== 'directory') {
       for (const path of byPath.keys()) {
@@ -244,7 +249,7 @@ async function identifyFile(
   mode: number,
   store: LeftoverStore,
 ): Promise<{ hash: string; inSnapshot: boolean }> {
-  const sameMode = store.snapshotIsStart && (await modeInSnapshot(store, path, 'file')) === mode;
+  const sameMode = (await modeInSnapshot(store, path, 'file')) === mode;
   if (path === GIT_INDEX) {
     // Any git command may rewrite the index only to refresh its cached timestamps: compare what it lists.
     const listed = await stagedEntries(root);

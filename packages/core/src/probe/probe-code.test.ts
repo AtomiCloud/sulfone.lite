@@ -14,7 +14,7 @@ afterAll(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-async function write(name: string, helper: string): Promise<{ kind: 'file'; modulePath: string; bundled: false }> {
+async function write(name: string, helper: string): Promise<string> {
   const probes = join(root, name, 'probes');
   await mkdir(join(probes, 'lib'), { recursive: true });
   await writeFile(
@@ -22,7 +22,7 @@ async function write(name: string, helper: string): Promise<{ kind: 'file'; modu
     `import { help } from './lib/helper';\nimport 'yaml';\nexport default help;\n`,
   );
   await writeFile(join(probes, 'lib/helper.ts'), helper);
-  return { kind: 'file', modulePath: join(probes, 'gate.ts'), bundled: false };
+  return join(probes, 'gate.ts');
 }
 
 test('the hash follows local imports and ignores where the source lives', async () => {

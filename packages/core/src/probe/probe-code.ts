@@ -1,24 +1,20 @@
 import { readFile } from 'node:fs/promises';
 import { dirname, relative } from 'node:path';
 import { comparePaths, sha256 } from '../util';
-import type { ProbeSource } from './matrix';
 
 /** Identity of the code a probe runs, for the report. */
 export type ProbeCode = {
   /**
    * Hash over the definition file and every file it imports by relative path, with
-   * their relative names. Absent for a built-in probe: the engine version covers it.
+   * their relative names. Absent for a built-in probe (the engine version covers it) and
+   * for one whose files could not all be read.
    */
   sha256?: string;
   /** Imports the hash does NOT cover: packages, resolved outside the probe source. */
   uncovered?: string[];
 };
 
-export async function identifyProbeCode(source: ProbeSource | undefined): Promise<ProbeCode> {
-  if (source?.kind !== 'file') {
-    return {};
-  }
-  const entry = source.modulePath;
+export async function identifyProbeCode(entry: string): Promise<ProbeCode> {
   const hashes = new Map<string, string>();
   const uncovered = new Set<string>();
   const visit = async (file: string): Promise<void> => {

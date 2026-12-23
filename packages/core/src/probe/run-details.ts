@@ -1,6 +1,6 @@
 import type { ProbeFeatureIdentity } from '@cyanprint/contracts';
 import { sha256 } from '../util';
-import { featureLabel, type ResolvedFeatureProbes } from './matrix';
+import { featureLabel, type ProbeSource, type ResolvedFeatureProbes } from './matrix';
 import { identifyProbeCode, type ProbeCode } from './probe-code';
 import type { ReusedCommand } from './shared-command';
 
@@ -27,7 +27,8 @@ export type ProbeExecutionSpan = {
  * covers it. The engine draws no such conclusion itself.
  *
  * What is NOT here: which files a command read. Nothing short of tracing every process
- * tells, so `environment.snapshotTree` — the whole probed tree — is the honest answer.
+ * tells, so the honest answer is the whole tree — and `environment.trackedTree` covers
+ * only its tracked files, not ignored ones that `setup.pre` produced.
  */
 export type ProbeRunDetails = {
   parallelism: number;
@@ -40,18 +41,36 @@ export type ProbeRunDetails = {
     platform: string;
     /** Which tools the commands could find: a hash of `PATH`. In a Nix shell its entries pin tool versions. */
     pathSha256: string;
-    /** Git tree id of the sealed snapshot: every tracked byte the probes ran against. */
-    snapshotTree?: string;
+    /** Git tree id of the sealed snapshot: every TRACKED byte the probes ran against. */
+    trackedTree?: string;
   };
   probes: Array<
     ProbeFeatureIdentity & {
       probe: string;
-      code: ProbeCode;
-      commands?: string[];
-      runs: Array<{ role: ProbeRole; startedMs: number; durationMs: number; reused?: ReusedCommand }>;
+      /** Absent when the source changed while the matrix ran: it is unknown which version did. */
+      code?: ProbeCode;
+      runs: Array<{
+        role: ProbeRole;
+        startedMs: number;
+        durationMs: number;
+        commands?: string[];
+        reused?: ReusedCommand;
+      }>;
     }
   >;
 };
+
+/** Identity of every probe's code, by definition file; built-ins have none of their own. */
+export type CodeIdentities = Map<string, ProbeCode>;
+
+export async function identifyCode(features: ResolvedFeatureProbes[]): Promise<CodeIdentities> {
+  const files = new Set(
+    features.flatMap(feature =>
+      feature.probes.flatMap(({ source }) => (source?.kind === 'file' ? [source.modulePath] : [])),
+    ),
+  );
+  return new Map(await Promise.all([...files].map(async file => [file, await identifyProbeCode(file)] as const)));
+}
 
 export async function buildRunDetails(args: {
   features: ResolvedFeatureProbes[];
@@ -60,30 +79,38 @@ export async function buildRunDetails(args: {
   parallelism: number;
   setupMs: number;
   endSweepMs?: number;
-  snapshotTree?: string;
+  trackedTree?: string;
+  /** From before the first probe ran. */
+  code: CodeIdentities;
 }): Promise<ProbeRunDetails> {
-  const probes = await Promise.all(
-    args.features.flatMap(feature =>
-      feature.probes.map(async ({ probe, source }) => {
-        const label = featureLabel(feature.feature);
-        const spans = args.spans.filter(span => span.feature === label && span.probe === probe.name);
-        const commands = spans.find(span => span.commands)?.commands;
-        return {
-          ...feature.feature,
-          probe: probe.name,
-          code: await identifyProbeCode(source),
-          ...(commands ? { commands } : {}),
-          runs: spans
-            .toSorted((left, right) => left.startedAt - right.startedAt)
-            .map(span => ({
-              role: span.role,
-              startedMs: span.startedAt - args.startedAt,
-              durationMs: span.endedAt - span.startedAt,
-              ...(span.reused ? { reused: span.reused } : {}),
-            })),
-        };
-      }),
-    ),
+  const codeNow = await identifyCode(args.features);
+  const codeOf = (source: ProbeSource | undefined): ProbeCode | undefined => {
+    if (source?.kind !== 'file') {
+      return {};
+    }
+    const before = args.code.get(source.modulePath);
+    return before?.sha256 === codeNow.get(source.modulePath)?.sha256 ? before : undefined;
+  };
+  const probes = args.features.flatMap(feature =>
+    feature.probes.map(({ probe, source }) => {
+      const label = featureLabel(feature.feature);
+      const spans = args.spans.filter(span => span.feature === label && span.probe === probe.name);
+      const code = codeOf(source);
+      return {
+        ...feature.feature,
+        probe: probe.name,
+        ...(code ? { code } : {}),
+        runs: spans
+          .toSorted((left, right) => left.startedAt - right.startedAt)
+          .map(span => ({
+            role: span.role,
+            startedMs: span.startedAt - args.startedAt,
+            durationMs: span.endedAt - span.startedAt,
+            ...(span.commands ? { commands: span.commands } : {}),
+            ...(span.reused ? { reused: span.reused } : {}),
+          })),
+      };
+    }),
   );
   return {
     parallelism: args.parallelism,
@@ -94,7 +121,7 @@ export async function buildRunDetails(args: {
       bun: Bun.version,
       platform: `${process.platform}-${process.arch}`,
       pathSha256: sha256(process.env.PATH ?? ''),
-      ...(args.snapshotTree ? { snapshotTree: args.snapshotTree } : {}),
+      ...(args.trackedTree ? { trackedTree: args.trackedTree } : {}),
     },
     probes,
   };

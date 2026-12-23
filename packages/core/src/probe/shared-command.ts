@@ -12,14 +12,15 @@ import {
 } from './leftovers';
 
 /**
- * Run a command once when several healthy probes open with the very same one on the
- * very same tree (four formatter features, one `pre-commit run treefmt --all-files`).
+ * Opt-in: run a command once when several healthy probes open with the very same one on
+ * the very same tree (four formatter features, one `pre-commit run treefmt --all-files`).
  *
  * Shared only when all of this holds, and otherwise simply run again:
  *
  * - it is the FIRST command of a healthy probe, never of a mutation or a control;
  * - both sandboxes hold the same tree — same starting tree id, and not one path
- *   touched since the sandbox was made ready — and both probes the same environment;
+ *   touched since the sandbox was made ready — and both probes the same environment
+ *   and time limit;
  * - the run that is reused exited 0, was not cut short, and left no process behind;
  * - it did not work outside the sandbox in a way the engine can see: no container or
  *   daemon command, no output naming a path it just created elsewhere;
@@ -29,8 +30,10 @@ import {
  * What the command left behind is reproduced in the reusing sandbox, so the rest of
  * the probe meets the tree it would have made itself.
  *
- * The cost is stated, not hidden: a command that is red one time in ten used to get
- * one chance per feature to show it, and now gets one per pass.
+ * Why it is not the default: what a command silently does OUTSIDE the sandbox cannot be
+ * seen, so a second run that would have failed over it (`mkdir /tmp/lock`) is missed.
+ * And a command that is red one time in ten gets one chance per pass to show it, not one
+ * per feature.
  */
 export type SharedCommandAccess = {
   /** Where the results of one pass live: outside every sandbox. */
@@ -62,6 +65,8 @@ type SharedResult = {
 /** Too many paths to compare around every command; such a tree is simply not shared. */
 const MAX_SHARED_TREE = 20_000;
 
+const POLL_MS = 50;
+
 /** Commands that hand their work to something outside the probe's process group. */
 const OUTSIDE_WORKERS = /\b(docker|podman|nerdctl|buildah|systemctl|systemd-run|launchctl|setsid|nohup|daemonize)\b/;
 
@@ -77,16 +82,12 @@ export async function writeSharedStart(
   return true;
 }
 
-/**
- * `repo` with its first `exec` shared. `defer` must end the process: the same command
- * is running for another probe right now, so this one gives its slot back and starts
- * over once the result is there. Nothing has run yet at that point, so it is not a retry.
- */
+/** `repo` with its first `exec` shared. */
 export function shareFirstCommand(
   repo: ProbeRepo,
   access: SharedCommandAccess,
-  sandbox: string,
-  hooks: { reused(command: ReusedCommand): void; defer(key: string): never },
+  { sandboxPath: sandbox, timeoutMs }: { sandboxPath: string; timeoutMs: number },
+  onReuse: (command: ReusedCommand) => void,
 ): ProbeRepo {
   let first = true;
   return {
@@ -106,29 +107,27 @@ export function shareFirstCommand(
       }
 
       // The environment too: a probe may have changed `process.env` before this command.
-      const key = sha256(JSON.stringify([tree, command, opts ?? {}, Object.entries(process.env).sort()]));
+      const environment = Object.entries(process.env).sort();
+      const key = sha256(JSON.stringify([tree, command, opts ?? {}, timeoutMs, environment]));
       if (await claim(access.dir, key)) {
         return record(key, access, sandbox, { command, run: () => repo.exec(command, opts), leftNow });
       }
-      const known = await outcomeOf(access.dir, key);
-      if (known === 'running') {
-        return hooks.defer(key);
+      let known = await outcomeOf(access.dir, key);
+      while (known === 'running') {
+        // Same time limit, begun earlier: if that run ends in time, so does this wait.
+        await Bun.sleep(POLL_MS);
+        known = await outcomeOf(access.dir, key);
       }
       const reproducible = known === 'unshareable' ? undefined : onlyAdds(start.applied, known.left);
       if (known === 'unshareable' || !reproducible) {
         return repo.exec(command, opts);
       }
       await applyLeftovers(sandbox, reproducible, start.store.blobs);
-      hooks.reused({ command, ranIn: known.ranIn });
+      onReuse({ command, ranIn: known.ranIn });
       const here = (text: string) => text.replaceAll(known.sandbox, sandbox);
       return { exitCode: 0, stdout: here(known.stdout), stderr: here(known.stderr), timedOut: false };
     },
   };
-}
-
-/** Has the run a deferred probe waits for ended — with a result, or without one? */
-export async function sharedCommandSettled(dir: string, key: string): Promise<boolean> {
-  return (await outcomeOf(dir, key)) !== 'running';
 }
 
 async function record(

@@ -154,7 +154,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
     timeoutMs: parseTimeoutSeconds(flagString(flags, 'timeout')),
     keepSandboxes: flagBool(flags, 'keep-sandbox'),
     controls: controlsMode,
-    shareCommands: !flagBool(flags, 'rerun-shared-commands'),
+    shareCommands: flagBool(flags, 'share-commands'),
   };
 
   const result = await runProbeMatrix({ repoPath, probeSources, features, selection, options });

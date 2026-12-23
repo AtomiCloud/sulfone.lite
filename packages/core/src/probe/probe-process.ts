@@ -3,7 +3,6 @@ import { fileURLToPath } from 'node:url';
 import {
   OUTCOME_BY_EXIT,
   PROBE_RUNNER_SUBCOMMAND,
-  RUNNER_EXIT,
   type ProbeOutcome,
   type ProbeRunnerNotes,
   type ProbeRunnerPayload,
@@ -21,11 +20,6 @@ export type ProbeProcessResult = {
   reason?: string;
   /** What the runner noted down; absent when it was killed before it could. */
   notes?: ProbeRunnerNotes;
-  /**
-   * Set when the probe has NOT run: its first command is running for another probe
-   * right now (see `shared-command.ts`). Call again once that key has settled.
-   */
-  waitingFor?: string;
 };
 
 const RUNNER_PATH = fileURLToPath(new URL('./probe-runner.ts', import.meta.url));
@@ -130,9 +124,6 @@ export async function runProbeInSubprocess(args: ProbeRunnerPayload): Promise<Pr
   const notes = args.notesPath === undefined ? undefined : await readNotes(args.notesPath);
   if (timedOut) {
     return { outcome: 'timeout', reason: `probe timed out after ${args.timeoutMs}ms` };
-  }
-  if (exitCode === RUNNER_EXIT.waiting && notes?.waitingFor !== undefined) {
-    return { outcome: 'engine-failed', reason: 'the probe has not run yet', waitingFor: notes.waitingFor };
   }
   const outcome = exitCode === null ? undefined : OUTCOME_BY_EXIT[exitCode];
   if (!outcome) {

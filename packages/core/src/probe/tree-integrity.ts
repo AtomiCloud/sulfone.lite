@@ -5,9 +5,10 @@ import { gitTextOrUndefined } from './sandbox';
 
 /**
  * The `--controls hash-sweep` guard: a fingerprint of a run sandbox taken before and
- * after ONE mutation. An identical fingerprint proves the mutation restored the tree
+ * after ONE mutation. An identical fingerprint shows the mutation restored the tree
  * byte for byte, so the in-run controls would only re-prove the healthy tree and can
- * be skipped; anything else falls back to the full controls.
+ * be skipped; anything else falls back to the full controls. Not compared: `.git`, and
+ * what git already ignored before the mutation (dependency caches).
  */
 type TreeIntegrityEntry = {
   kind: 'file' | 'directory' | 'symlink';

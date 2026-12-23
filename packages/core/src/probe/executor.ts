@@ -3,7 +3,13 @@ import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import type { ProbeVerdict, ProbeVerdictReason } from '@cyanprint/contracts';
 import { markEngineRunDirRetained } from '@cyanprint/contracts/run-dir';
-import { buildRunDetails, type ProbeExecutionSpan, type ProbeRole, type ProbeRunDetails } from './run-details';
+import {
+  buildRunDetails,
+  identifyCode,
+  type ProbeExecutionSpan,
+  type ProbeRole,
+  type ProbeRunDetails,
+} from './run-details';
 import { gitTextOrUndefined, ProbeSetupError, prepareProbeSandboxSource, type ProbeSandboxSource } from './sandbox';
 import { runProbeInSubprocess, type ProbeOutcome, type ProbeProcessResult } from './probe-process';
 import {
@@ -24,7 +30,7 @@ import {
 } from './controls';
 import {
   groupByFeature,
-  healthyStartTask,
+  runHealthyStart,
   runHealthySweep,
   type HealthyGroup,
   type HealthyPassContext,
@@ -72,7 +78,7 @@ export type ProbeExecutionOptions = {
   controls?: ProbeControlsMode;
   /**
    * Let healthy probes that open with the same command on the same tree run it once per
-   * pass (default true; no effect in `full`). See `shared-command.ts`.
+   * pass (default false; no effect in `full`). See `shared-command.ts` for what that gives up.
    */
   shareCommands?: boolean;
 };
@@ -123,6 +129,7 @@ export async function executeProbeMatrix(args: {
   const defaultTimeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
 
   const parallelism = options.parallelism ?? availableParallelism();
+  const code = await identifyCode(args.features);
   const controls: ProbeControlsRecord = { mode: options.controls ?? 'full', ledger: 'trusted', hashGuards: [] };
 
   let source;
@@ -160,6 +167,7 @@ export async function executeProbeMatrix(args: {
           startedAt,
           parallelism,
           setupMs: Date.now() - startedAt,
+          code,
         }),
       };
     }
@@ -173,7 +181,7 @@ export async function executeProbeMatrix(args: {
   const baseline = createBaselineLedger();
   const setupMs = Date.now() - startedAt;
   let endSweepMs: number | undefined;
-  let snapshotTree: string | undefined;
+  let trackedTree: string | undefined;
   const notesDir = join(source.root, 'notes');
   const runTask = (run: ProbeRunPlan, runIndex: number): PoolTask => ({
     run: async () => {
@@ -196,7 +204,7 @@ export async function executeProbeMatrix(args: {
   });
   try {
     await mkdir(notesDir, { recursive: true });
-    snapshotTree = (await gitTextOrUndefined(source.snapshotPath, ['rev-parse', 'HEAD^{tree}']))?.trim();
+    trackedTree = (await gitTextOrUndefined(source.snapshotPath, ['rev-parse', 'HEAD^{tree}']))?.trim();
     if (controls.mode === 'full' || !runs.some(run => run.kind === 'mutation')) {
       await runPool(runs.map(runTask), parallelism);
       if (controls.mode !== 'full') {
@@ -208,8 +216,7 @@ export async function executeProbeMatrix(args: {
       const groups = groupByFeature(runs.flatMap(run => (run.kind === 'baseline' ? run.baselines : [])));
       const healthy: HealthyPassContext = {
         source,
-        shareCommands: options.shareCommands ?? true,
-        timeoutOf: planned => planned.probe.timeoutMs ?? defaultTimeoutMs,
+        shareCommands: options.shareCommands ?? false,
         runProbe: (planned, role, sandbox, share) =>
           executeProbe(
             planned,
@@ -231,7 +238,7 @@ export async function executeProbeMatrix(args: {
           }
         },
       };
-      const tasks: PoolTask[] = groups.map(group => healthyStartTask(group, healthy));
+      const tasks: PoolTask[] = groups.map(group => ({ run: () => runHealthyStart(group, healthy) }));
       for (const [runIndex, run] of runs.entries()) {
         if (run.kind === 'mutation') {
           // The healthy probes go first, so by now most features have shown how long their gate takes.
@@ -287,7 +294,8 @@ export async function executeProbeMatrix(args: {
       parallelism,
       setupMs,
       endSweepMs,
-      snapshotTree,
+      trackedTree,
+      code,
     }),
   };
 }
@@ -647,9 +655,6 @@ async function executeProbe(
         share,
       })
     : { outcome: 'engine-failed', reason: 'resolved probe has no isolated runner source' };
-  if (result.waitingFor !== undefined) {
-    return result; // It has not run: nothing to record.
-  }
   ctx.spans.push({
     runIndex: ctx.runIndex,
     role,

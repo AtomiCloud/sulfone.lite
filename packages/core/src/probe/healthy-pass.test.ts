@@ -123,6 +123,57 @@ describe('healthy probes run in parallel, feature by feature', () => {
     expect(run.endSweep?.failures.map(failure => failure.feature)).toEqual(['local/tpl#c']);
   }, 60_000);
 
+  test('a red seen only in a wrongly predicted tree is dropped', async () => {
+    // Alone, `b` leaves `second`; after `a` it does not, so `c` never meets it in sequence.
+    const run = await sweep({
+      a: { gate: 'touch first' },
+      b: { gate: 'test -e first || touch second' },
+      c: { gate: 'test ! -e second' },
+    });
+
+    expect(run.verdicts).toEqual([...ALL_GOOD]);
+    expect(run.controls.ledger).toBe('trusted');
+    expect(run.endSweep?.sequentialFrom?.feature).toBe('local/tpl#c');
+  }, 60_000);
+
+  test.each([
+    ['a hard link', 'echo old > one && ln one two'],
+    ['a pipe', 'mkfifo pipe'],
+    ['another mode on the repo directory', 'chmod 700 .'],
+  ])(
+    '%s left behind keeps the sweep in one real sandbox',
+    async (_label, gate) => {
+      const run = await sweep({ a: { gate } });
+
+      expect(run.verdicts).toEqual([...ALL_GOOD]);
+      expect(run.endSweep?.sequentialFrom?.feature).toBe('local/tpl#b');
+    },
+    60_000,
+  );
+
+  test('the same file installed under another umask does not cost the parallel sweep', async () => {
+    const install = (umask: string) => `umask ${umask}; test -e tool || echo x > tool`;
+    const run = await sweep({
+      a: { gate: install('022') },
+      b: { gate: install('002') },
+      c: { gate: 'test ! -g tool' },
+    });
+
+    expect(run.verdicts).toEqual([...ALL_GOOD]);
+    expect(run.endSweep?.sequentialFrom).toBeUndefined();
+  }, 60_000);
+
+  test('with setup.post the sweep stays in one sandbox', async () => {
+    const setup = `setup: { post: ['mkdir -p d && chmod 700 d'] },`;
+    const run = await sweep({
+      a: { setup, gate: 'chmod 755 d' },
+      b: { gate: 'test "$(ls -ld d | cut -c1-10)" = drwx------' },
+    });
+
+    expect(run.endSweep?.sequentialFrom?.reason).toContain('setup.post');
+    expect(run.endSweep?.failures.map(failure => failure.feature)).toEqual(['local/tpl#b']);
+  }, 60_000);
+
   test('leftovers that cannot be reproduced put the sweep back in sequence, without a false alarm', async () => {
     const run = await sweep({
       a: { gate: 'pwd > where' },
@@ -167,13 +218,14 @@ describe('healthy probes run in parallel, feature by feature', () => {
   }, 60_000);
 });
 
-describe('identical first commands run once per pass', () => {
+describe('shareCommands: identical first commands run once per pass', () => {
+  const SHARE = { shareCommands: true };
   const SAME = 'cat a.txt b.txt > joined && sleep 0.5 && echo done';
 
   test('the result and what the command left are reproduced, separately for the start and the sweep', async () => {
     const reader = `const r = await repo.exec(${JSON.stringify(SAME)});
       if (!r.stdout.includes('done') || !(await repo.read('joined')).includes('healthy')) throw new Error('not reproduced');`;
-    const run = await sweep({ a: { baseline: reader }, b: { baseline: reader } });
+    const run = await sweep({ a: { baseline: reader }, b: { baseline: reader } }, SHARE);
 
     expect(run.verdicts).toEqual([...ALL_GOOD]);
     // In the sweep `b` meets the tree `a` left: not the same tree, so not the same command.
@@ -182,13 +234,13 @@ describe('identical first commands run once per pass', () => {
   }, 60_000);
 
   test('a command that leaves nothing is shared in both passes', async () => {
-    const run = await sweep({ a: { gate: 'sleep 0.5' }, b: { gate: 'sleep 0.5' } });
+    const run = await sweep({ a: { gate: 'sleep 0.5' }, b: { gate: 'sleep 0.5' } }, SHARE);
 
     expect(run.reused.map(entry => entry.split(' ')[0]).sort()).toEqual(['baseline', 'sweep']);
   }, 60_000);
 
-  test('shareCommands: false runs everything', async () => {
-    const run = await sweep({ a: { gate: 'sleep 0.5' }, b: { gate: 'sleep 0.5' } }, { shareCommands: false });
+  test('is off by default', async () => {
+    const run = await sweep({ a: { gate: 'sleep 0.5' }, b: { gate: 'sleep 0.5' } });
 
     expect(run.verdicts).toEqual([...ALL_GOOD]);
     expect(run.reused).toEqual([]);
@@ -202,7 +254,7 @@ describe('identical first commands run once per pass', () => {
   ])(
     'a command that %s is never shared',
     async (_label, gate) => {
-      expect((await sweep({ a: { gate }, b: { gate } })).reused).toEqual([]);
+      expect((await sweep({ a: { gate }, b: { gate } }, SHARE)).reused).toEqual([]);
     },
     60_000,
   );
@@ -210,11 +262,14 @@ describe('identical first commands run once per pass', () => {
   test('neither a changed tree nor a changed environment counts as the same start', async () => {
     const changedTree = `await repo.write('new', 'x'); ${runGate('sleep 0.3', 'r.exitCode !== 0')}`;
     const changedEnvironment = `process.env.CHANGED = 'x'; ${runGate('sleep 0.3', 'r.exitCode !== 0')}`;
-    const run = await sweep({
-      a: { gate: 'sleep 0.3' },
-      b: { baseline: changedTree },
-      c: { baseline: changedEnvironment },
-    });
+    const run = await sweep(
+      {
+        a: { gate: 'sleep 0.3' },
+        b: { baseline: changedTree },
+        c: { baseline: changedEnvironment },
+      },
+      SHARE,
+    );
 
     expect(run.verdicts).toEqual([...ALL_GOOD]);
     expect(run.reused).toEqual([]);
@@ -225,12 +280,14 @@ describe('run details', () => {
   test('carry durations and what identifies each proof', async () => {
     const { details } = await sweep({});
 
-    expect(details.environment.snapshotTree).toMatch(/^[0-9a-f]{40}$/);
+    expect(details.environment.trackedTree).toMatch(/^[0-9a-f]{40}$/);
     expect(details.environment.pathSha256).toMatch(/^[0-9a-f]{64}$/);
     const green = details.probes.find(probe => probe.name === 'a' && probe.probe === 'green');
-    expect(green?.code.sha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(green?.commands).toEqual(['grep -q healthy a.txt']);
-    expect(green?.runs.map(run => run.role)).toEqual(['baseline', 'sweep']);
+    expect(green?.code?.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(green?.runs.map(run => [run.role, run.commands])).toEqual([
+      ['baseline', ['grep -q healthy a.txt']],
+      ['sweep', ['grep -q healthy a.txt']],
+    ]);
     expect(green?.runs.every(run => run.durationMs > 0)).toBe(true);
   }, 60_000);
 });

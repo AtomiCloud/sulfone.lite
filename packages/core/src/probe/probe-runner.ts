@@ -129,15 +129,8 @@ export async function runProbeRunner(raw: string | undefined): Promise<number> {
     },
   });
   if (payload.share) {
-    repo = shareFirstCommand(repo, payload.share, payload.sandboxPath, {
-      reused: command => {
-        notes.reused = command;
-      },
-      defer: key => {
-        notes.waitingFor = key;
-        writeNotes();
-        process.exit(RUNNER_EXIT.waiting);
-      },
+    repo = shareFirstCommand(repo, payload.share, payload, command => {
+      notes.reused = command;
     });
   }
   const { exec } = repo;
