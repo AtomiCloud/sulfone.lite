@@ -33,7 +33,7 @@ export type ProbeRunDetails = {
   parallelism: number;
   /** Most memory the probes running at once were expected to need together; absent when nothing limited it. */
   memoryLimitMb?: number;
-  /** Every probe plus the engine; memory and processes at their fullest moment. */
+  /** Every probe plus the engine's own process, at their fullest moment together; no setup or git commands. */
   footprint?: Footprint;
   totalMs: number;
   /** Snapshot and `setup.pre`, before the first probe. */

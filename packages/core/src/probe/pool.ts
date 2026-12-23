@@ -45,8 +45,7 @@ export async function runPool(tasks: PoolTask[], limits: PoolLimits): Promise<vo
       if (!task) {
         break;
       }
-      const done: Promise<void> = task
-        .run()
+      const done: Promise<void> = (async () => task.run())()
         .catch(error => {
           errors.push(error);
         })

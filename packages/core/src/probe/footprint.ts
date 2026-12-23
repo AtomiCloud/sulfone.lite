@@ -11,7 +11,10 @@ import { dirname, join } from 'node:path';
  */
 export type Footprint = {
   cpuSeconds: number;
-  /** Peak private memory of the whole process tree; memory shared between processes or with the page cache is left out. */
+  /**
+   * Peak anonymous memory (heap and stack) of the whole process tree, added up per process:
+   * pages a fork still shares count for each, files and shared memory for none.
+   */
   peakMemoryMb?: number;
   /** Most processes alive at one moment, the probe's own runner included. */
   peakProcesses?: number;
@@ -19,52 +22,75 @@ export type Footprint = {
 
 type Usage = { memoryKb: number; processes: number };
 
+/** A probe's process group: its runner leads it, and every command joins it. */
+type Tracked = { peak: Usage; members: Set<number> };
+
 const SAMPLE_MS = 200;
+/** Sampling may take at most one part in this many of the engine's time. */
+const SAMPLE_SHARE = 20;
 
 /** Without this kernel interface children cannot be found cheaply; then nothing is claimed. */
 const CAN_SAMPLE = existsSync(`/proc/${process.pid}/task/${process.pid}/children`);
 
 /** Samples every probe of one matrix on one timer. */
 export class FootprintMeter {
-  private readonly tracked = new Map<number, Usage>();
+  private readonly tracked = new Map<number, Tracked>();
   private readonly cpuAtStart = process.cpuUsage();
-  private readonly timer = CAN_SAMPLE ? setInterval(() => this.sample(), SAMPLE_MS) : undefined;
   private cpuSeconds = 0;
   private readonly peak: Usage = { memoryKb: 0, processes: 0 };
+  private timer: ReturnType<typeof setTimeout> | undefined;
 
-  /** Follow a process tree until the returned function is called with the CPU time it used. */
-  track(pid: number): (cpuSeconds: number) => Footprint {
-    const usage: Usage = { memoryKb: 0, processes: 0 };
-    this.tracked.set(pid, usage);
+  constructor() {
+    this.schedule(SAMPLE_MS);
+  }
+
+  /** Follow a process group until the returned function is called with the CPU time it used. */
+  track(leader: number): (cpuSeconds: number) => Footprint {
+    const tracked: Tracked = { peak: { memoryKb: 0, processes: 0 }, members: new Set([leader]) };
+    this.tracked.set(leader, tracked);
     return cpuSeconds => {
-      this.tracked.delete(pid);
+      this.tracked.delete(leader);
       this.cpuSeconds += cpuSeconds;
-      return describe(cpuSeconds, usage);
+      return describe(cpuSeconds, tracked.peak);
     };
   }
 
-  /** The whole matrix so far: every probe plus the engine itself, memory at its fullest moment. */
+  /** Every probe so far plus the engine's own process, memory at its fullest moment. Not setup commands. */
   total(): Footprint {
     const { user, system } = process.cpuUsage(this.cpuAtStart);
     return describe(this.cpuSeconds + (user + system) / 1e6, this.peak);
   }
 
   stop(): void {
-    clearInterval(this.timer);
+    clearTimeout(this.timer);
+  }
+
+  private schedule(delayMs: number): void {
+    if (CAN_SAMPLE) {
+      this.timer = setTimeout(() => {
+        const startedAt = performance.now();
+        this.sample();
+        this.schedule(Math.max(SAMPLE_MS, (performance.now() - startedAt) * SAMPLE_SHARE));
+      }, delayMs);
+      this.timer.unref();
+    }
   }
 
   private sample(): void {
-    const now: Usage = { memoryKb: privateMemoryKb(process.pid), processes: 1 };
-    for (const [pid, usage] of this.tracked) {
-      const tree = readTree(pid);
-      usage.memoryKb = Math.max(usage.memoryKb, tree.memoryKb);
-      usage.processes = Math.max(usage.processes, tree.processes);
-      now.memoryKb += tree.memoryKb;
-      now.processes += tree.processes;
+    const now: Usage = { memoryKb: readProcess(process.pid)?.memoryKb ?? 0, processes: 1 };
+    for (const [leader, { peak, members }] of this.tracked) {
+      const usage = readGroup(leader, members);
+      raise(peak, usage);
+      now.memoryKb += usage.memoryKb;
+      now.processes += usage.processes;
     }
-    this.peak.memoryKb = Math.max(this.peak.memoryKb, now.memoryKb);
-    this.peak.processes = Math.max(this.peak.processes, now.processes);
+    raise(this.peak, now);
   }
+}
+
+function raise(peak: Usage, now: Usage): void {
+  peak.memoryKb = Math.max(peak.memoryKb, now.memoryKb);
+  peak.processes = Math.max(peak.processes, now.processes);
 }
 
 function describe(cpuSeconds: number, usage: Usage): Footprint {
@@ -74,35 +100,44 @@ function describe(cpuSeconds: number, usage: Usage): Footprint {
   };
 }
 
-function readTree(root: number): Usage {
-  const tree: Usage = { memoryKb: 0, processes: 0 };
-  const pending = [root];
-  for (let pid = pending.pop(); pid !== undefined; pid = pending.pop()) {
-    const memoryKb = privateMemoryKb(pid);
-    if (memoryKb > 0) {
-      tree.memoryKb += memoryKb;
-      tree.processes += 1;
+/** Known members stay followed when their parent exits first (a gate's background server). */
+function readGroup(leader: number, members: Set<number>): Usage {
+  const usage: Usage = { memoryKb: 0, processes: 0 };
+  // A Set visits what is added while it is walked.
+  for (const pid of members) {
+    const found = readProcess(pid);
+    if (!found || (pid !== leader && found.group !== leader)) {
+      members.delete(pid);
+      continue;
     }
+    usage.memoryKb += found.memoryKb;
+    usage.processes += 1;
     try {
       for (const thread of readdirSync(`/proc/${pid}/task`)) {
-        pending.push(...numbers(readFileSync(`/proc/${pid}/task/${thread}/children`, 'utf8')));
+        for (const child of numbers(readFileSync(`/proc/${pid}/task/${thread}/children`, 'utf8'))) {
+          members.add(child);
+        }
       }
     } catch {
       // It ended between two reads.
     }
   }
-  return tree;
+  return usage;
 }
 
 function numbers(text: string): number[] {
   return text.split(/\s+/).filter(Boolean).map(Number);
 }
 
-function privateMemoryKb(pid: number): number {
+function readProcess(pid: number): { memoryKb: number; group: number } | undefined {
   try {
-    return Number(/^RssAnon:\s+(\d+) kB/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))?.[1] ?? 0);
+    const status = readFileSync(`/proc/${pid}/status`, 'utf8');
+    return {
+      memoryKb: Number(/^RssAnon:\s+(\d+) kB/m.exec(status)?.[1] ?? 0),
+      group: Number(/^NSpgid:\s+(\d+)/m.exec(status)?.[1]),
+    };
   } catch {
-    return 0;
+    return undefined;
   }
 }
 
@@ -122,20 +157,41 @@ export function availableMemoryMb(): number | undefined {
   }
 }
 
-/** The tightest cgroup v2 limit above this process, less what is in use and not just cache. */
-function containerMemoryLeft(root = '/sys/fs/cgroup'): number {
+/** The tightest cgroup limit above this process, less what is in use and not just cache. */
+function containerMemoryLeft(): number {
+  const groups = readFileSync('/proc/self/cgroup', 'utf8');
+  const v2 = /^0::(.*)$/m.exec(groups)?.[1];
+  const v1 = /^\d+:(?:[^:]*,)?memory(?:,[^:]*)?:(.*)$/m.exec(groups)?.[1];
+  return Math.min(
+    memoryLeftIn('/sys/fs/cgroup', v2, ['memory.max', 'memory.current', 'inactive_file']),
+    memoryLeftIn('/sys/fs/cgroup/memory', v1, [
+      'memory.limit_in_bytes',
+      'memory.usage_in_bytes',
+      'total_inactive_file',
+    ]),
+  );
+}
+
+/** Inside a container `own` may be the host's path; its limit then sits at the mount's root, which is read too. */
+function memoryLeftIn(
+  root: string,
+  own: string | undefined,
+  [limitFile, usageFile, cacheField]: [string, string, string],
+): number {
   let left = Number.POSITIVE_INFINITY;
-  const own = /^0::(.*)$/m.exec(readFileSync('/proc/self/cgroup', 'utf8'))?.[1] ?? '/';
+  if (own === undefined) {
+    return left;
+  }
   for (let path = own; ; path = dirname(path)) {
     try {
-      const limit = readFileSync(join(root, path, 'memory.max'), 'utf8').trim();
-      if (limit !== 'max') {
-        const used = Number(readFileSync(join(root, path, 'memory.current'), 'utf8'));
-        const cache = /^inactive_file (\d+)$/m.exec(readFileSync(join(root, path, 'memory.stat'), 'utf8'))?.[1];
-        left = Math.min(left, Number(limit) - used + Number(cache ?? 0));
+      const read = (file: string) => readFileSync(join(root, path, file), 'utf8').trim();
+      const limit = Number(read(limitFile)); // NaN for "max".
+      if (Number.isFinite(limit)) {
+        const cache = new RegExp(`^${cacheField} (\\d+)$`, 'm').exec(read('memory.stat'))?.[1];
+        left = Math.min(left, limit - Number(read(usageFile)) + Number(cache ?? 0));
       }
     } catch {
-      // No limit at this level (the root has no such file).
+      // No limit at this level (the real root has no such file).
     }
     if (path === '/' || path === '.') {
       return Math.max(0, left);

@@ -209,7 +209,12 @@ export async function executeProbeMatrix(args: {
   const notesDir = join(source.root, 'notes');
   const meter = new FootprintMeter();
   const peaks = new Map<string, number>();
-  const memoryMbOf = (feature: string): number => peaks.get(feature) ?? UNKNOWN_PROBE_MEMORY_MB;
+  const measured = new Set<string>();
+  const memoryMbOf = (feature: string): number => {
+    const peak = peaks.get(feature) ?? 0;
+    // One small probe says nothing about the feature's next one, and `setup.post` is not measured.
+    return measured.has(feature) && !source.hasPostSetup ? peak : Math.max(peak, UNKNOWN_PROBE_MEMORY_MB);
+  };
   // Every feature's healthy probes may run in one of these: next to a mutation as controls, or as the baseline.
   const widestMemoryMb = (): number =>
     Math.max(0, ...args.features.map(({ feature }) => memoryMbOf(featureLabel(feature))));
@@ -274,7 +279,12 @@ export async function executeProbeMatrix(args: {
       };
       const tasks: PoolTask[] = groups.map(group => ({
         memoryMb: () => memoryMbOf(group.feature),
-        run: () => runHealthyStart(group, healthy),
+        run: async () => {
+          await runHealthyStart(group, healthy);
+          if (peaks.has(group.feature)) {
+            measured.add(group.feature);
+          }
+        },
       }));
       for (const [runIndex, run] of runs.entries()) {
         if (run.kind === 'mutation') {
