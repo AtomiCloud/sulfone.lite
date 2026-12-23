@@ -11,9 +11,10 @@ const MAIN = join(import.meta.dir, '../main.ts');
 const outcomes = (features: Record<string, Record<string, ProbeVerdict>>, ledger = 'trusted'): ProbeOutcomes => ({
   controls: { ledger },
   report: {
-    features: Object.entries(features).map(([name, probes]) => ({
-      template: 'local/tpl',
-      name,
+    features: Object.entries(features).map(([label, probes]) => ({
+      // `template name`, or a name alone.
+      template: label.split(' ').at(-2) ?? 'local/tpl',
+      name: label.split(' ').at(-1),
       probes: Object.entries(probes).map(([probe, verdict]) => ({
         name: probe,
         kind: 'mutation',
@@ -37,13 +38,15 @@ describe('compareProbeOutcomes', () => {
     ]);
   });
 
-  test('keeps names apart that only look the same when joined', () => {
-    const before = outcomes({ a: { 'b/x': 'missed' }, 'a/b': { x: 'caught' } });
-    const now = outcomes({ a: { 'b/x': 'caught' }, 'a/b': { x: 'caught' } });
+  test.each([
+    ['a', 'b/x', 'a/b', 'x'],
+    ['t/a b', 'x', 't/a#b c', 'x'],
+    ['t/a b#c', 'x', 't/a#b c', 'x'],
+  ])('keeps names apart that only look the same when joined: %s, %s', (feature, probe, otherFeature, otherProbe) => {
+    const before = outcomes({ [feature]: { [probe]: 'missed' }, [otherFeature]: { [otherProbe]: 'caught' } });
+    const now = outcomes({ [feature]: { [probe]: 'caught' }, [otherFeature]: { [otherProbe]: 'caught' } });
 
-    expect(compareProbeOutcomes(before, now)).toEqual([
-      { subject: 'local/tpl#a b/x', before: 'missed', now: 'caught' },
-    ]);
+    expect(compareProbeOutcomes(before, now)).toMatchObject([{ before: 'missed', now: 'caught' }]);
   });
 });
 

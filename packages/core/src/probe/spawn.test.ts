@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runDetachedCommand, trackProcessGroup } from './spawn';
@@ -191,6 +191,49 @@ describe('engine termination kills live detached process groups', () => {
     }, 30_000);
   }
 });
+
+test('a SIGKILLed engine cannot clean up: the probe runner stops itself and its gate command', async () => {
+  // Arrange
+  const dir = await mkdtemp(join(tmpdir(), 'cyanprint-spawn-orphan-'));
+  await writeFile(
+    join(dir, 'a.ts'),
+    `export default { contractVersion: 1, probes: [{ name: 'green', description: 'd', kind: 'baseline',
+      async run(repo) { await repo.exec('echo "$PPID $$" > pids; sleep 300'); } }] };\n`,
+  );
+  const args = {
+    source: { kind: 'file', modulePath: join(dir, 'a.ts'), bundled: false },
+    feature: { template: 'local/tpl', name: 'a' },
+    probeName: 'green',
+    sandboxPath: dir,
+    timeoutMs: 60_000,
+  };
+  const script =
+    `import { runProbeInSubprocess } from ${JSON.stringify(join(import.meta.dir, 'probe-process.ts'))};\n` +
+    `await runProbeInSubprocess(${JSON.stringify(args)});\n`;
+  const engine = Bun.spawn([process.execPath, '-e', script], { stdout: 'ignore', stderr: 'ignore' });
+  let pids: number[] = [];
+  try {
+    pids = await waitFor(async () => {
+      const text = await Bun.file(join(dir, 'pids'))
+        .text()
+        .catch(() => '');
+      return text.endsWith('\n') ? text.trim().split(' ').map(Number) : undefined;
+    }, 10_000);
+    expect(pids.map(processAlive)).toEqual([true, true]);
+
+    // Act
+    engine.kill('SIGKILL');
+    await engine.exited;
+
+    // Assert
+    await waitFor(async () => (pids.some(processAlive) ? undefined : true), 10_000);
+  } finally {
+    engine.kill('SIGKILL');
+    for (const pid of pids.filter(processAlive)) {
+      process.kill(pid, 'SIGKILL');
+    }
+  }
+}, 30_000);
 
 describe('a detached command that exits normally takes its leftover group with it', () => {
   test('a backgrounded in-group child is killed once the command exits', async () => {

@@ -23,17 +23,20 @@ export function compareProbeOutcomes(earlier: ProbeOutcomes, current: ProbeOutco
     new Map([
       [JSON.stringify(['ledger']), controls.ledger],
       ...report.features.flatMap(({ template, name, probes }) =>
-        probes.map(probe => [JSON.stringify([`${template}#${name}`, probe.name]), probe.verdict] as const),
+        probes.map(probe => [JSON.stringify([template, name, probe.name]), probe.verdict] as const),
       ),
     ]);
   const [before, now] = [outcomesOf(earlier), outcomesOf(current)];
   return [...new Set([...before.keys(), ...now.keys()])]
     .filter(key => before.get(key) !== now.get(key))
-    .map(key => ({
-      subject: (JSON.parse(key) as string[]).join(' '),
-      before: before.get(key) ?? 'not run',
-      now: now.get(key) ?? 'not run',
-    }));
+    .map(key => {
+      const [template, name, probe] = JSON.parse(key) as string[];
+      return {
+        subject: probe === undefined ? (template as string) : `${template}#${name} ${probe}`,
+        before: before.get(key) ?? 'not run',
+        now: now.get(key) ?? 'not run',
+      };
+    });
 }
 
 /** On stderr, so that it is seen next to `--json`. */

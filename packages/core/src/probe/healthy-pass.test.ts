@@ -145,6 +145,12 @@ describe.each(['safe', 'fast'] as const)('healthy mode %s', mode => {
     60_000,
   );
 
+  test('no gate can tell two runs apart by the folder name', async () => {
+    const result = await run(mode, () => ({ b: { gate: 'test "$(basename "$PWD")" = repo' } }));
+
+    expect([result.green, result.red]).toEqual([PROVEN, CAUGHT]);
+  }, 60_000);
+
   test('nothing runs next to a feature that runs alone', async () => {
     const result = await run(mode, () => ({ b: { extra: 'runsAlone: true,' }, c: { extra: 'runsAlone: true,' } }));
 
@@ -167,7 +173,7 @@ describe.each(['safe', 'fast'] as const)('healthy mode %s', mode => {
     const one = await run(mode, () => ({}), { parallelism: 1 });
     // Only the first sandbox, which is the first healthy run's.
     const post = await run(mode, () => ({
-      a: { extra: `setup: { post: ['case $PWD in *run-1) touch contaminated;; esac'] },` },
+      a: { extra: `setup: { post: ['case $PWD in */run-1/*) touch contaminated;; esac'] },` },
       b: { gate: 'test ! -e contaminated' },
     }));
 
@@ -318,16 +324,30 @@ describe('leftovers in the repo', () => {
     expect(safe.green).toEqual(reference.green);
   }, 60_000);
 
-  // The one thing of this kind `safe` cannot see: it goes through the shared sandbox once, not twice.
-  test('left only the first time a feature ever runs: only the reference sees it', async () => {
-    const define: Case = out => ({
-      a: { gate: `test -e ${out}/warm || touch ${out}/warm x` },
-      b: { gate: 'test ! -e x' },
-    });
-
-    expect((await run('one-by-one', define)).green).toEqual(BROKEN);
-    expect((await run('safe', define)).green).toEqual(PROVEN);
-  }, 60_000);
+  // `safe` sends the features through a shared sandbox once, not twice: after the last mutation.
+  test.each<[string, Case]>([
+    [
+      'shows only the first time a feature ever runs',
+      out => ({ a: { gate: `test -e ${out}/warm || touch ${out}/warm x` }, b: { gate: 'test ! -e x' } }),
+    ],
+    [
+      'is hidden by something a mutation did outside its sandbox',
+      out => ({
+        a: { gate: 'touch x' },
+        b: {
+          gate: `test ! -e x || test -e ${out}/flag; r=$?; touch ${out}/ready; exit $r`,
+          mutation: `await repo.exec('for i in $(seq 100); do test -e ${out}/ready && break; sleep .1; done; touch ${out}/flag'); ${sabotage('b')}`,
+        },
+      }),
+    ],
+  ])(
+    'a fault that %s: only the reference sees it',
+    async (_, define) => {
+      expect((await run('one-by-one', define)).green).toEqual(BROKEN);
+      expect((await run('safe', define)).green).toEqual(PROVEN);
+    },
+    60_000,
+  );
 });
 
 test('safe finds a cache that one feature poisons for a later one', async () => {

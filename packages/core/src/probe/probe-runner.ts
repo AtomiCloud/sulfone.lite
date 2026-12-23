@@ -44,18 +44,33 @@ type ProbeRunnerPayload = {
 const SELF_DEADLINE_SLACK_MS = 10_000;
 
 function armSelfDeadline(timeoutMs: number): void {
-  const timer = setTimeout(() => {
-    console.error(`probe-runner: exceeded its own deadline (${timeoutMs}ms + ${SELF_DEADLINE_SLACK_MS}ms); exiting`);
-    try {
-      // The runner leads its own group when the parent spawned it; take its gate
-      // commands down with it. Not a leader (run by hand) → ESRCH, ignored.
-      process.kill(-process.pid, 'SIGKILL');
-    } catch {
-      // not a group leader
-    }
-    process.exit(RUNNER_EXIT.engineFailed);
-  }, timeoutMs + SELF_DEADLINE_SLACK_MS);
+  const timer = setTimeout(
+    () => exitWithGroup(`exceeded its own deadline (${timeoutMs}ms + ${SELF_DEADLINE_SLACK_MS}ms)`),
+    timeoutMs + SELF_DEADLINE_SLACK_MS,
+  );
   timer.unref();
+}
+
+/** A SIGKILLed parent cannot stop its runners, so each one looks for itself. */
+function exitWithParent(): void {
+  const parent = process.ppid;
+  setInterval(() => {
+    if (process.ppid !== parent) {
+      exitWithGroup('its parent is gone');
+    }
+  }, 1000).unref();
+}
+
+function exitWithGroup(reason: string): never {
+  console.error(`probe-runner: ${reason}; exiting`);
+  try {
+    // The runner leads its own group when the parent spawned it; take its gate
+    // commands down with it. Not a leader (run by hand) → ESRCH, ignored.
+    process.kill(-process.pid, 'SIGKILL');
+  } catch {
+    // not a group leader
+  }
+  process.exit(RUNNER_EXIT.engineFailed);
 }
 
 async function loadProbe(payload: ProbeRunnerPayload): Promise<Probe> {
@@ -102,6 +117,7 @@ export async function runProbeRunner(raw: string | undefined): Promise<number> {
     return RUNNER_EXIT.engineFailed;
   }
 
+  exitWithParent();
   if (Number.isFinite(payload.timeoutMs) && payload.timeoutMs > 0) {
     armSelfDeadline(payload.timeoutMs);
   }

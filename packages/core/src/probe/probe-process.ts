@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import type { ProbeFeatureIdentity } from '@cyanprint/contracts';
 import { OUTCOME_BY_EXIT, PROBE_RUNNER_SUBCOMMAND, type ProbeOutcome } from './probe-runner-protocol';
-import { collectPipe, drainPipe, killProcessTree, trackProcessGroup } from './spawn';
+import { collectPipe, drainPipe, holdWhileTerminating, killProcessTree, trackProcessGroup } from './spawn';
 import type { ProbeSource } from './matrix';
 
 // The outcome vocabulary and exit-code mapping live in `probe-runner-protocol.ts`,
@@ -129,6 +129,7 @@ export async function runProbeInSubprocess(args: {
     }
     release();
   }
+  await holdWhileTerminating();
 
   if (timedOut) {
     return { outcome: 'timeout', reason: `probe timed out after ${args.timeoutMs}ms` };

@@ -1,4 +1,4 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { ProbeFeatureIdentity, ProbeRunReport } from '@cyanprint/contracts';
 import { CyanError, PROBE_CONTRACT_VERSION, problem } from '@cyanprint/contracts';
@@ -21,6 +21,7 @@ import {
 import { parseFlags, flagBool, flagString, parseParallel } from '../args';
 import { failure, kv, printJson, printSection, success } from '../ui';
 import { compareProbeOutcomes, printProbeDifferences, readProbeReport, type ProbeOutcomes } from './probe-compare';
+import { startReport } from './probe-report-file';
 
 /**
  * `cyanprint probe` (FR12/FR13): prove feature promises against an ALREADY
@@ -48,6 +49,14 @@ export async function probeCommand(argv: string[]): Promise<void> {
   const probesFlag = flagString(flags, 'probes');
   const featuresFlag = flagString(flags, 'features');
   const updateManifest = flagBool(flags, 'update-manifest');
+  const compareFile = flagString(flags, 'compare');
+  const reportPath = flagString(flags, 'report');
+
+  // First of all, so a run that is refused leaves no old report either. `--compare` may name the same file.
+  const reading = compareFile ? readProbeReport(compareFile) : undefined;
+  await reading?.catch(() => undefined);
+  const writeReport = repo && reportPath ? await startReport(reportPath) : undefined;
+  const earlier = await reading;
 
   if (updateManifest) {
     if (!templateFlag) {
@@ -118,9 +127,6 @@ export async function probeCommand(argv: string[]): Promise<void> {
     throw new Error('probe needs a probe source: --template <dir>, or --probes <dir> with --features <file>');
   }
 
-  // Read before the run: a typo must not cost a whole matrix, and --report may overwrite the file.
-  const compareFile = flagString(flags, 'compare');
-  const earlier = compareFile ? await readProbeReport(compareFile) : undefined;
   const comparison = (current: ProbeOutcomes) =>
     compareFile && earlier ? { with: compareFile, differences: compareProbeOutcomes(earlier, current) } : undefined;
 
@@ -144,10 +150,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
       note: 'no declared features to probe',
       ...(compared ? { comparison: compared } : {}),
     };
-    const reportPath = flagString(flags, 'report');
-    if (reportPath) {
-      await writeFile(reportPath, JSON.stringify(emptyPayload, null, 2), 'utf8');
-    }
+    await writeReport?.(emptyPayload);
     if (json) {
       printJson(emptyPayload);
     } else {
@@ -205,10 +208,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
     ...(options.keepSandboxes ? { snapshotPath: result.snapshotPath, sandboxes } : {}),
   };
 
-  const reportPath = flagString(flags, 'report');
-  if (reportPath) {
-    await writeFile(reportPath, JSON.stringify(payload, null, 2), 'utf8');
-  }
+  await writeReport?.(payload);
   const failed =
     counts.missed > 0 ||
     counts.broken > 0 ||
