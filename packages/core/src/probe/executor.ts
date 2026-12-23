@@ -224,7 +224,7 @@ export async function executeProbeMatrix(args: {
   };
 }
 
-export type SandboxSource = Awaited<ReturnType<typeof prepareProbeSandboxSource>>;
+type SandboxSource = Awaited<ReturnType<typeof prepareProbeSandboxSource>>;
 
 /** Every baseline probe once more, in one fresh sandbox, after the whole matrix finished. */
 async function executeEndSweep(args: {
@@ -347,7 +347,7 @@ export async function executeRun(args: {
   return { mutation: mutationLabel, sandboxPath: args.options.keepSandboxes ? sandbox.path : undefined };
 }
 
-export type ProbeContext = {
+type ProbeContext = {
   runIndex: number;
   sandbox: string;
   defaultTimeoutMs: number;
@@ -356,7 +356,7 @@ export type ProbeContext = {
   wrap?: (argv: string[]) => string[];
 };
 
-export type RunContext = ProbeContext & {
+type RunContext = ProbeContext & {
   verdicts: Map<string, ProbeVerdict>;
   reasons: Map<string, ProbeVerdictReason>;
   baseline: BaselineLedger;
@@ -405,7 +405,7 @@ async function evaluateHashGuard(
  * baseline run is always run 0, so it is already executing before any mutation run
  * can ask; `settled` resolves when it ends for ANY reason (so nothing waits forever).
  */
-export type BaselineLedger = {
+type BaselineLedger = {
   /** Raw outcome of each baseline probe, keyed by `probeKey`. */
   outcomes: Map<string, ProbeOutcome>;
   /** Features (`template#name`) with at least one baseline that failed on its own. */
