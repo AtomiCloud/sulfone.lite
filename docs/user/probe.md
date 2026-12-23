@@ -89,6 +89,18 @@ cyanprint probe ./my-app --template ./my-template --controls sweep-only --health
 cyanprint probe ./my-app --template ./my-template --controls sweep-only --compare fast.json
 ```
 
+### Report details
+
+Next to the verdicts, `details` in `--report`/`--json` says what the run cost and what each proof rests on:
+
+- Timings: `totalMs`, `setupMs`, `endSweepMs`, and the start and duration of every run of every probe.
+- `footprint` of every run: `cpuSeconds`, `peakMemoryMb` (heap and stack of all its processes added up) and `peakProcesses`. Memory and processes are sampled at most five times a second, on Linux only, so a short spike can be missed. Work a command hands to a daemon (`nix-daemon`, `dockerd`) is not in it.
+- `code`: a hash of the probe's definition file and the files an import scan finds from there. `code.uncovered` lists what is known to be missing from it, such as packages and computed imports. Its absence does not prove that the hash covers everything.
+- `commands`: what each run gave `repo.exec`.
+- `environment`: the git tree of the probed commit, a hash of `PATH`, and the Bun version.
+
+It does not say which files a command read. The engine cannot know that, so treat every proof as covering the whole tree.
+
 ## Test-flow probe tier
 
 ```yaml

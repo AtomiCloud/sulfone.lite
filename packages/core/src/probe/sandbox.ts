@@ -341,7 +341,7 @@ async function materializeRawBlob(repoPath: string, destination: string, entry: 
   await chmod(absolute, entry.mode === '100755' ? 0o755 : 0o644);
 }
 
-async function gitTreeForRepositoryRoot(repoPath: string): Promise<string | undefined> {
+export async function gitTreeForRepositoryRoot(repoPath: string): Promise<string | undefined> {
   let topLevel: string;
   try {
     topLevel = await gitOutput(repoPath, ['rev-parse', '--show-toplevel']);

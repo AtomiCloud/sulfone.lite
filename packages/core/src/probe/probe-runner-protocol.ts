@@ -7,6 +7,20 @@
  * literals that must be hand-synchronised.
  */
 
+import type { ProbeFeatureIdentity } from '@cyanprint/contracts';
+import type { ProbeSource } from './matrix';
+
+/** What the parent hands the runner, as JSON on argv — NEVER the environment, which probes inherit untouched. */
+export type ProbeRunnerPayload = {
+  source: ProbeSource;
+  feature: ProbeFeatureIdentity;
+  probeName: string;
+  sandboxPath: string;
+  timeoutMs: number;
+  /** File outside the sandbox for every command the probe gave `repo.exec`: for the report, never for a verdict. */
+  commandsPath: string;
+};
+
 /**
  * The raw outcomes an isolated probe run can produce. The executor maps these to
  * the five verdicts by probe kind (baseline vs mutation).

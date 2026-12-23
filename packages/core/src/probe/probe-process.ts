@@ -1,8 +1,13 @@
+import { readFile, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import type { ProbeFeatureIdentity } from '@cyanprint/contracts';
-import { OUTCOME_BY_EXIT, PROBE_RUNNER_SUBCOMMAND, type ProbeOutcome } from './probe-runner-protocol';
+import { trackFootprint, type Footprint } from './footprint';
+import {
+  OUTCOME_BY_EXIT,
+  PROBE_RUNNER_SUBCOMMAND,
+  type ProbeOutcome,
+  type ProbeRunnerPayload,
+} from './probe-runner-protocol';
 import { collectPipe, drainPipe, holdWhileTerminating, killProcessTree, trackProcessGroup } from './spawn';
-import type { ProbeSource } from './matrix';
 
 // The outcome vocabulary and exit-code mapping live in `probe-runner-protocol.ts`,
 // the single source of truth shared with the child runner. Re-exported here so the
@@ -13,6 +18,9 @@ export type ProbeProcessResult = {
   outcome: ProbeOutcome;
   /** Child diagnostic retained for verdict provenance when the outcome is non-pass. */
   reason?: string;
+  /** What the probe gave `repo.exec`; absent when it was killed before it could be noted. */
+  commands?: string[];
+  footprint?: Footprint;
 };
 
 const RUNNER_PATH = fileURLToPath(new URL('./probe-runner.ts', import.meta.url));
@@ -63,24 +71,17 @@ function runnerSpawnArgs(payload: string): string[] {
  * daemonization) escapes the kill — a DOCUMENTED, out-of-scope limitation. The
  * runner payload rides argv, never the environment, for the same reason.
  */
-export async function runProbeInSubprocess(args: {
-  source: ProbeSource;
-  feature: ProbeFeatureIdentity;
-  probeName: string;
-  sandboxPath: string;
-  timeoutMs: number;
+export async function runProbeInSubprocess({
   /** Puts something in front of the runner that replaces itself with it. */
+  wrap,
+  ...args
+}: Omit<ProbeRunnerPayload, 'commandsPath'> & {
   wrap?: (argv: string[]) => string[];
 }): Promise<ProbeProcessResult> {
-  const payload = JSON.stringify({
-    source: args.source,
-    feature: args.feature,
-    probeName: args.probeName,
-    sandboxPath: args.sandboxPath,
-    timeoutMs: args.timeoutMs,
-  });
-  const runner = runnerSpawnArgs(payload);
-  const proc = Bun.spawn(args.wrap?.(runner) ?? runner, {
+  // Next to the sandbox, not in it: the probe must not see it.
+  const commandsPath = `${args.sandboxPath}-commands-${crypto.randomUUID()}.json`;
+  const runner = runnerSpawnArgs(JSON.stringify({ ...args, commandsPath } satisfies ProbeRunnerPayload));
+  const proc = Bun.spawn(wrap?.(runner) ?? runner, {
     stdin: 'ignore',
     stdout: 'ignore',
     stderr: 'pipe',
@@ -88,6 +89,8 @@ export async function runProbeInSubprocess(args: {
   });
 
   const release = trackProcessGroup(proc.pid);
+  const measured = trackFootprint(proc.pid);
+  let footprint: Footprint;
   const stderrPipe = collectPipe(proc.stderr);
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -128,11 +131,13 @@ export async function runProbeInSubprocess(args: {
       // group already gone
     }
     release();
+    footprint = measured(Number(proc.resourceUsage()?.cpuTime.total ?? 0) / 1e6);
   }
   await holdWhileTerminating();
+  const commands = await readCommands(commandsPath);
 
   if (timedOut) {
-    return { outcome: 'timeout', reason: `probe timed out after ${args.timeoutMs}ms` };
+    return { outcome: 'timeout', footprint, reason: `probe timed out after ${args.timeoutMs}ms` };
   }
   const outcome = exitCode === null ? undefined : OUTCOME_BY_EXIT[exitCode];
   if (!outcome) {
@@ -144,13 +149,24 @@ export async function runProbeInSubprocess(args: {
     );
     return {
       outcome: 'engine-failed',
+      footprint,
       reason: `probe runner exited ${exitCode}: ${stderr.trim() || 'no diagnostic output'}`,
     };
   }
   if (outcome === 'passed') {
-    return { outcome };
+    return { outcome, commands, footprint };
   }
-  return { outcome, reason: stderr.trim() || defaultOutcomeReason(outcome) };
+  return { outcome, commands, footprint, reason: stderr.trim() || defaultOutcomeReason(outcome) };
+}
+
+async function readCommands(path: string): Promise<string[] | undefined> {
+  try {
+    return JSON.parse(await readFile(path, 'utf8')) as string[];
+  } catch {
+    return undefined;
+  } finally {
+    await rm(path, { force: true });
+  }
 }
 
 function defaultOutcomeReason(outcome: Exclude<ProbeOutcome, 'passed'>): string {

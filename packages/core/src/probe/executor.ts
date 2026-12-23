@@ -2,6 +2,7 @@ import { availableParallelism } from 'node:os';
 import type { ProbeVerdict, ProbeVerdictReason } from '@cyanprint/contracts';
 import { markEngineRunDirRetained } from '@cyanprint/contracts/run-dir';
 import { mapWithConcurrency } from '../util';
+import type { Footprint } from './footprint';
 import { ProbeSetupError, prepareProbeSandboxSource } from './sandbox';
 import { runProbeInSubprocess, type ProbeOutcome, type ProbeProcessResult } from './probe-process';
 import {
@@ -75,6 +76,9 @@ export type ProbeExecutionSpan = {
   probe: string;
   startedAt: number;
   endedAt: number;
+  /** Commands the probe gave `repo.exec`; absent when it was killed. */
+  commands?: string[];
+  footprint?: Footprint;
 };
 
 export type ProbeRunRecord = {
@@ -618,6 +622,8 @@ async function executeProbe(planned: PlannedProbe, role: ProbeRole, ctx: ProbeCo
     probe: planned.probe.name,
     startedAt,
     endedAt: Date.now(),
+    ...(result.commands ? { commands: result.commands } : {}),
+    ...(result.footprint ? { footprint: result.footprint } : {}),
   });
   return result;
 }
