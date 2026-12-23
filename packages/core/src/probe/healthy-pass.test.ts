@@ -163,6 +163,17 @@ describe('healthy probes run in parallel, feature by feature', () => {
     expect(run.endSweep?.sequentialFrom).toBeUndefined();
   }, 60_000);
 
+  test('a feature that puts a file back does not cost the parallel sweep', async () => {
+    const run = await sweep({
+      a: { gate: 'echo healthy again > c.txt' },
+      b: { gate: 'echo healthy > c.txt' },
+      c: { gate: 'test "$(cat c.txt)" = healthy' },
+    });
+
+    expect(run.verdicts).toEqual([...ALL_GOOD]);
+    expect(run.endSweep?.sequentialFrom).toBeUndefined();
+  }, 60_000);
+
   test('with setup.post the sweep stays in one sandbox', async () => {
     const setup = `setup: { post: ['mkdir -p d && chmod 700 d'] },`;
     const run = await sweep({

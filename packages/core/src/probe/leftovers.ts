@@ -41,6 +41,9 @@ export type Leftover =
 /** Sorted by path, at most one entry per path. */
 export type Leftovers = Leftover[];
 
+/** What one feature left, and which paths it rewrote to exactly what the snapshot holds. */
+export type CapturedTree = { leftovers: Leftovers; restored: string[] };
+
 export type LeftoverStore = {
   /** The sealed snapshot. */
   snapshotPath: string;
@@ -104,11 +107,12 @@ export async function captureLeftovers(args: {
   start: TreeState;
   applied: Leftovers;
   store: LeftoverStore;
-}): Promise<Leftovers> {
+}): Promise<CapturedTree> {
   const { root, start, store } = args;
   const appliedByPath = new Map(args.applied.map(entry => [entry.path, entry]));
   const now = await readTreeState(root);
   const leftovers: Leftovers = [];
+  const restored: string[] = [];
   let bytes = 0;
   const add = (entry: Leftover): void => {
     leftovers.push(entry);
@@ -152,6 +156,7 @@ export async function captureLeftovers(args: {
     const content = await readFile(join(root, path));
     const { hash, inSnapshot } = await identifyFile(root, path, content, stat.mode, store);
     if (inSnapshot) {
+      restored.push(path);
       continue;
     }
     refuseSandboxPath(root, path, content);
@@ -173,7 +178,7 @@ export async function captureLeftovers(args: {
       add({ path, kind: 'removed' });
     }
   }
-  return leftovers.sort((left, right) => comparePaths(left.path, right.path));
+  return { leftovers: leftovers.sort((left, right) => comparePaths(left.path, right.path)), restored };
 }
 
 /** Reproduce leftovers in a sandbox freshly forked from the snapshot. */
@@ -215,9 +220,12 @@ export async function applyLeftovers(root: string, leftovers: Leftovers, blobs: 
  * rewriting a file in place does not change it, and an installer that finds its file
  * already there leaves it alone. Only a prediction: the sweep checks the real tree.
  */
-export function composeLeftovers(earlier: Leftovers, later: Leftovers): Leftovers {
+export function composeLeftovers(earlier: Leftovers, later: CapturedTree): Leftovers {
   const byPath = new Map(earlier.map(entry => [entry.path, entry]));
-  for (const entry of later) {
+  for (const path of later.restored) {
+    byPath.delete(path);
+  }
+  for (const entry of later.leftovers) {
     const before = byPath.get(entry.path);
     if (before?.kind === 'file' && entry.kind === 'file' && before.hash === entry.hash) {
       continue;

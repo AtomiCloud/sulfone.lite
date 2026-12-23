@@ -6,6 +6,7 @@ import {
   composeLeftovers,
   readTreeState,
   treeId,
+  type CapturedTree,
   type Leftovers,
   type LeftoverStore,
   type TreeState,
@@ -37,7 +38,7 @@ import { listing } from './tree-integrity';
  * one. Where it does not — or where leftovers cannot be reproduced — the features after
  * that point run one after another in that same sandbox, as they always did.
  */
-type LeftTree = Leftovers | { unknown: string };
+type LeftTree = CapturedTree | { unknown: string };
 
 export type HealthyGroup = {
   feature: string;
@@ -226,9 +227,9 @@ export async function runHealthySweep(
           ? firstUnknown
           : 'unknown' in left
             ? `${group.feature}: ${left.unknown}`
-            : treeId(left) === treeId(next)
+            : treeId(left.leftovers) === treeId(next)
               ? undefined
-              : `${group.feature} left something else behind than on the untouched repo: ${difference(next, left)}`;
+              : `${group.feature} left something else behind than on the untouched repo: ${difference(next, left.leftovers)}`;
       }
     } finally {
       if (reason === undefined || (stray && stray.index < index)) {

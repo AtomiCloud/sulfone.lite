@@ -99,8 +99,10 @@ export function shareFirstCommand(
       }
       first = false;
       const start = JSON.parse(await readFile(access.startPath, 'utf8')) as SharedStart;
-      const leftNow = () =>
-        captureLeftovers({ root: sandbox, start: new Map(start.state), applied: start.applied, store: start.store });
+      const leftNow = async () => {
+        const { applied, store } = start;
+        return (await captureLeftovers({ root: sandbox, start: new Map(start.state), applied, store })).leftovers;
+      };
       const tree = treeId(start.applied);
       if ((await leftNow().then(treeId, () => undefined)) !== tree) {
         return repo.exec(command, opts);
