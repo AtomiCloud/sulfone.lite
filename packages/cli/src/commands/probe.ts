@@ -151,6 +151,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
   const selection = buildSelection(flagString(flags, 'feature'), flagString(flags, 'probe'));
   const options: ProbeExecutionOptions = {
     parallelism: parseParallel(flagString(flags, 'parallel')),
+    maxMemoryMb: parseMaxMemory(flagString(flags, 'max-memory')),
     timeoutMs: parseTimeoutSeconds(flagString(flags, 'timeout')),
     keepSandboxes: flagBool(flags, 'keep-sandbox'),
     controls: controlsMode,
@@ -414,6 +415,14 @@ function controlsRows(controls: ProbeControlsRecord): string[] {
     rows.push(kv('untrusted', controls.untrustedReason));
   }
   return rows;
+}
+
+function parseMaxMemory(value: string | undefined): number | undefined {
+  const parsed = value === undefined ? undefined : Number(value);
+  if (parsed !== undefined && (!Number.isInteger(parsed) || parsed < 1)) {
+    throw new Error(`--max-memory must be a positive number of megabytes, got "${value}"`);
+  }
+  return parsed;
 }
 
 function parseTimeoutSeconds(value: string | undefined): number | undefined {

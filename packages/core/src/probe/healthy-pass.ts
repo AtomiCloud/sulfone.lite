@@ -12,7 +12,7 @@ import {
   type TreeState,
 } from './leftovers';
 import { featureLabel, probeKey, type PlannedProbe } from './matrix';
-import { runPool } from './pool';
+import { runPool, type PoolLimits } from './pool';
 import type { ProbeProcessResult } from './probe-process';
 import { ProbeSetupError, type ProbeSandbox, type ProbeSandboxSource } from './sandbox';
 import { listing } from './tree-integrity';
@@ -57,6 +57,8 @@ type HealthyRole = 'baseline' | 'sweep';
 export type HealthyPassContext = {
   source: ProbeSandboxSource;
   runProbe(planned: PlannedProbe, role: HealthyRole, sandbox: string): Promise<ProbeProcessResult>;
+  /** What one of the feature's probes is expected to need at its fullest. */
+  memoryMbOf(feature: string): number;
   /** Called once per sandbox: disposes of it, or keeps and records it (`--keep-sandbox`). */
   finish(sandbox: ProbeSandbox, kind: HealthyRole, feature: string, startedAt: number): Promise<void>;
 };
@@ -140,7 +142,7 @@ async function runGroup(
 
 export async function runHealthySweep(
   groups: HealthyGroup[],
-  parallelism: number,
+  limits: PoolLimits,
   ctx: HealthyPassContext,
 ): Promise<HealthySweep> {
   const { trees, firstUnknown } = predictTrees(groups);
@@ -250,9 +252,10 @@ export async function runHealthySweep(
     await runPool(
       trees.map((tree, index) => ({
         estimateMs: () => (groups[index] as HealthyGroup).durationMs,
+        memoryMb: () => ctx.memoryMbOf((groups[index] as HealthyGroup).feature),
         run: () => sweepInParallel(tree, index),
       })),
-      parallelism,
+      limits,
     );
     if (skipped === undefined && unreproducible !== undefined) {
       sequentialFrom = { feature: (groups[0] as HealthyGroup).feature, reason: unreproducible };

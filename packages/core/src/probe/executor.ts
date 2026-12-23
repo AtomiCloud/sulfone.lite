@@ -35,7 +35,8 @@ import {
   type HealthyGroup,
   type HealthyPassContext,
 } from './healthy-pass';
-import { runPool, type PoolTask } from './pool';
+import { availableMemoryMb, FootprintMeter } from './footprint';
+import { runPool, type PoolLimits, type PoolTask } from './pool';
 import { captureTreeIntegrity, describeTreeIntegrityDifference, type TreeIntegrity } from './tree-integrity';
 
 /** Engine default per-probe timeout (FR10); per-probe `timeoutMs` overrides it. */
@@ -57,6 +58,27 @@ export function resolveSetupTimeoutMs(options: ProbeExecutionOptions, defaultTim
   return options.setupTimeoutMs ?? Math.max(DEFAULT_SETUP_TIMEOUT_MS, defaultTimeoutMs);
 }
 
+/** Share of the available memory the matrix may plan with: probes are measured by sampling, which misses spikes. */
+const MEMORY_SHARE = 0.75;
+
+/** What a probe is taken to need until its feature has been measured once: one Nix evaluation. */
+const UNKNOWN_PROBE_MEMORY_MB = 1_024;
+
+function defaultMemoryLimitMb(): number | undefined {
+  const available = availableMemoryMb();
+  return available === undefined ? undefined : Math.floor(available * MEMORY_SHARE);
+}
+
+/** Where every probe run of one matrix leaves what it cost. */
+type ProbeMeasurement = {
+  spans: ProbeExecutionSpan[];
+  /** Where runner processes leave their notes for the report. */
+  notesDir: string;
+  meter: FootprintMeter;
+  /** Highest memory seen so far, by feature: what its next probe is expected to need. */
+  peaks: Map<string, number>;
+};
+
 export type ProbeExecutionOptions = {
   /**
    * Concurrent runs. Default = min(number of runs, os.availableParallelism()) —
@@ -73,6 +95,11 @@ export type ProbeExecutionOptions = {
   keepSandboxes?: boolean;
   /** Parent directory for the engine-managed sandbox tree. */
   sandboxRoot?: string;
+  /**
+   * Most memory the probes running at once may be expected to need together. Defaults to
+   * a share of what the machine, or the container, has available when the matrix starts.
+   */
+  maxMemoryMb?: number;
   /** How mutations are validated (default `full`); see {@link ProbeControlsMode}. */
   controls?: ProbeControlsMode;
 };
@@ -123,6 +150,8 @@ export async function executeProbeMatrix(args: {
   const defaultTimeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
 
   const parallelism = options.parallelism ?? availableParallelism();
+  const memoryLimitMb = options.maxMemoryMb ?? defaultMemoryLimitMb();
+  const limits: PoolLimits = { parallelism, memoryMb: memoryLimitMb };
   const code = await identifyCode(args.features);
   const controls: ProbeControlsRecord = { mode: options.controls ?? 'full', ledger: 'trusted', hashGuards: [] };
 
@@ -160,6 +189,7 @@ export async function executeProbeMatrix(args: {
           spans: [],
           startedAt,
           parallelism,
+          memoryLimitMb,
           setupMs: Date.now() - startedAt,
           code,
         }),
@@ -177,7 +207,18 @@ export async function executeProbeMatrix(args: {
   let endSweepMs: number | undefined;
   let trackedTree: string | undefined;
   const notesDir = join(source.root, 'notes');
+  const meter = new FootprintMeter();
+  const peaks = new Map<string, number>();
+  const memoryMbOf = (feature: string): number => peaks.get(feature) ?? UNKNOWN_PROBE_MEMORY_MB;
+  // Every feature's healthy probes may run in one of these: next to a mutation as controls, or as the baseline.
+  const widestMemoryMb = (): number =>
+    Math.max(0, ...args.features.map(({ feature }) => memoryMbOf(featureLabel(feature))));
+  const measure: ProbeMeasurement = { spans, notesDir, meter, peaks };
   const runTask = (run: ProbeRunPlan, runIndex: number): PoolTask => ({
+    memoryMb: () =>
+      run.kind === 'mutation' && controls.mode === 'sweep-only'
+        ? memoryMbOf(featureLabel(run.mutation.feature))
+        : widestMemoryMb(),
     run: async () => {
       const startedAt = Date.now();
       const record = await executeRun({
@@ -187,11 +228,10 @@ export async function executeProbeMatrix(args: {
         defaultTimeoutMs,
         verdicts,
         reasons,
-        spans,
+        measure,
         options,
         controls,
         baseline,
-        notesDir,
       });
       runRecords.push({ ...record, runIndex, kind: run.kind, startedAt, endedAt: Date.now() });
     },
@@ -200,7 +240,7 @@ export async function executeProbeMatrix(args: {
     await mkdir(notesDir, { recursive: true });
     trackedTree = (await gitTextOrUndefined(source.snapshotPath, ['rev-parse', 'HEAD^{tree}']))?.trim();
     if (controls.mode === 'full' || !runs.some(run => run.kind === 'mutation')) {
-      await runPool(runs.map(runTask), parallelism);
+      await runPool(runs.map(runTask), limits);
       if (controls.mode !== 'full') {
         settleEndSweep(controls, { runIndex: runs.length, ran: false, skipped: NOTHING_TO_SWEEP, failures: [] });
       }
@@ -215,9 +255,9 @@ export async function executeProbeMatrix(args: {
             runIndex: role === 'sweep' ? runs.length : 0,
             sandbox,
             defaultTimeoutMs,
-            spans,
-            notesDir,
+            measure,
           }),
+        memoryMbOf,
         finish: async (sandbox, kind, feature, startedAt) => {
           runRecords.push({
             runIndex: kind === 'sweep' ? runs.length : 0,
@@ -232,7 +272,10 @@ export async function executeProbeMatrix(args: {
           }
         },
       };
-      const tasks: PoolTask[] = groups.map(group => ({ run: () => runHealthyStart(group, healthy) }));
+      const tasks: PoolTask[] = groups.map(group => ({
+        memoryMb: () => memoryMbOf(group.feature),
+        run: () => runHealthyStart(group, healthy),
+      }));
       for (const [runIndex, run] of runs.entries()) {
         if (run.kind === 'mutation') {
           // The healthy probes go first, so by now most features have shown how long their gate takes.
@@ -240,13 +283,13 @@ export async function executeProbeMatrix(args: {
           tasks.push({ ...runTask(run, runIndex), stage: 1, estimateMs: () => own?.durationMs });
         }
       }
-      await runPool(tasks, parallelism);
+      await runPool(tasks, limits);
       if (groups.length === 0) {
         settleEndSweep(controls, { runIndex: runs.length, ran: false, skipped: NOTHING_TO_SWEEP, failures: [] });
       } else {
         // Only now: a sweep that starts before the last mutation ended vouches for nothing.
         const sweepStartedAt = Date.now();
-        const { overturned, ...sweep } = await runHealthySweep(groups, parallelism, healthy);
+        const { overturned, ...sweep } = await runHealthySweep(groups, limits, healthy);
         endSweepMs = Date.now() - sweepStartedAt;
         for (const [key, result] of overturned) {
           for (const group of groups) {
@@ -260,6 +303,7 @@ export async function executeProbeMatrix(args: {
       settleBaselineVerdicts(healthyOutcomes(groups), { verdicts, reasons, baseline });
     }
   } finally {
+    meter.stop();
     if (options.keepSandboxes) {
       // Retained sandboxes are evidence for a human to read after this process is gone,
       // so mark them: the run-dir reaper treats an unmarked root whose owner has exited
@@ -286,6 +330,8 @@ export async function executeProbeMatrix(args: {
       spans,
       startedAt,
       parallelism,
+      memoryLimitMb,
+      footprint: meter.total(),
       setupMs,
       endSweepMs,
       trackedTree,
@@ -317,13 +363,12 @@ async function executeRun(args: {
   defaultTimeoutMs: number;
   verdicts: Map<string, ProbeVerdict>;
   reasons: Map<string, ProbeVerdictReason>;
-  spans: ProbeExecutionSpan[];
+  measure: ProbeMeasurement;
   options: ProbeExecutionOptions;
   controls: ProbeControlsRecord;
   baseline: BaselineLedger;
-  notesDir: string;
 }): Promise<{ mutation?: { feature: string; probe: string }; sandboxPath?: string }> {
-  const { run, runIndex, defaultTimeoutMs, verdicts, spans, baseline, notesDir } = args;
+  const { run, runIndex, defaultTimeoutMs, verdicts, measure, baseline } = args;
   const mutationLabel =
     run.kind === 'mutation'
       ? { feature: `${run.mutation.feature.template}#${run.mutation.feature.name}`, probe: run.mutation.probe.name }
@@ -353,9 +398,8 @@ async function executeRun(args: {
         defaultTimeoutMs,
         verdicts,
         reasons: args.reasons,
-        spans,
+        measure,
         baseline,
-        notesDir,
       });
     } else {
       const integrity = args.controls.mode === 'hash-sweep' ? await fingerprint(sandbox.path) : undefined;
@@ -365,9 +409,8 @@ async function executeRun(args: {
         defaultTimeoutMs,
         verdicts,
         reasons: args.reasons,
-        spans,
+        measure,
         baseline,
-        notesDir,
         controls: args.controls,
         integrity,
       });
@@ -384,9 +427,7 @@ type ProbeContext = {
   runIndex: number;
   sandbox: string;
   defaultTimeoutMs: number;
-  spans: ProbeExecutionSpan[];
-  /** Where runner processes leave their notes for the report. */
-  notesDir: string;
+  measure: ProbeMeasurement;
 };
 
 type RunContext = ProbeContext & {
@@ -634,16 +675,25 @@ async function executeProbe(planned: PlannedProbe, role: ProbeRole, ctx: ProbeCo
   const timeoutMs = planned.probe.timeoutMs ?? ctx.defaultTimeoutMs;
   const startedAt = Date.now();
   const result: ProbeProcessResult = planned.source
-    ? await runProbeInSubprocess({
-        source: planned.source,
-        feature: planned.feature,
-        probeName: planned.probe.name,
-        sandboxPath: ctx.sandbox,
-        timeoutMs,
-        notesPath: join(ctx.notesDir, `${crypto.randomUUID()}.json`),
-      })
+    ? await runProbeInSubprocess(
+        {
+          source: planned.source,
+          feature: planned.feature,
+          probeName: planned.probe.name,
+          sandboxPath: ctx.sandbox,
+          timeoutMs,
+          notesPath: join(ctx.measure.notesDir, `${crypto.randomUUID()}.json`),
+        },
+        ctx.measure.meter,
+      )
     : { outcome: 'engine-failed', reason: 'resolved probe has no isolated runner source' };
-  ctx.spans.push({
+  const { footprint } = result;
+  if (footprint?.peakMemoryMb !== undefined) {
+    const feature = featureLabel(planned.feature);
+    const { peaks } = ctx.measure;
+    peaks.set(feature, Math.max(peaks.get(feature) ?? 0, footprint.peakMemoryMb));
+  }
+  ctx.measure.spans.push({
     runIndex: ctx.runIndex,
     role,
     feature: featureLabel(planned.feature),
@@ -651,6 +701,7 @@ async function executeProbe(planned: PlannedProbe, role: ProbeRole, ctx: ProbeCo
     startedAt,
     endedAt: Date.now(),
     ...(result.notes ? { commands: result.notes.commands } : {}),
+    ...(footprint ? { footprint } : {}),
   });
   return result;
 }

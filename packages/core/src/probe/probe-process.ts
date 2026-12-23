@@ -1,5 +1,6 @@
 import { readFile, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import type { Footprint, FootprintMeter } from './footprint';
 import {
   OUTCOME_BY_EXIT,
   PROBE_RUNNER_SUBCOMMAND,
@@ -20,6 +21,7 @@ export type ProbeProcessResult = {
   reason?: string;
   /** What the runner noted down; absent when it was killed before it could. */
   notes?: ProbeRunnerNotes;
+  footprint?: Footprint;
 };
 
 const RUNNER_PATH = fileURLToPath(new URL('./probe-runner.ts', import.meta.url));
@@ -70,7 +72,10 @@ function runnerSpawnArgs(payload: string): string[] {
  * daemonization) escapes the kill — a DOCUMENTED, out-of-scope limitation. The
  * runner payload rides argv, never the environment, for the same reason.
  */
-export async function runProbeInSubprocess(args: ProbeRunnerPayload): Promise<ProbeProcessResult> {
+export async function runProbeInSubprocess(
+  args: ProbeRunnerPayload,
+  meter: FootprintMeter,
+): Promise<ProbeProcessResult> {
   const proc = Bun.spawn(runnerSpawnArgs(JSON.stringify(args)), {
     stdin: 'ignore',
     stdout: 'ignore',
@@ -79,6 +84,8 @@ export async function runProbeInSubprocess(args: ProbeRunnerPayload): Promise<Pr
   });
 
   const release = trackProcessGroup(proc.pid);
+  const measured = meter.track(proc.pid);
+  let footprint: Footprint;
   const stderrPipe = collectPipe(proc.stderr);
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -119,11 +126,12 @@ export async function runProbeInSubprocess(args: ProbeRunnerPayload): Promise<Pr
       // group already gone
     }
     release();
+    footprint = measured(Number(proc.resourceUsage()?.cpuTime.total ?? 0) / 1e6);
   }
 
   const notes = args.notesPath === undefined ? undefined : await readNotes(args.notesPath);
   if (timedOut) {
-    return { outcome: 'timeout', reason: `probe timed out after ${args.timeoutMs}ms` };
+    return { outcome: 'timeout', footprint, reason: `probe timed out after ${args.timeoutMs}ms` };
   }
   const outcome = exitCode === null ? undefined : OUTCOME_BY_EXIT[exitCode];
   if (!outcome) {
@@ -135,13 +143,14 @@ export async function runProbeInSubprocess(args: ProbeRunnerPayload): Promise<Pr
     );
     return {
       outcome: 'engine-failed',
+      footprint,
       reason: `probe runner exited ${exitCode}: ${stderr.trim() || 'no diagnostic output'}`,
     };
   }
   if (outcome === 'passed') {
-    return { outcome, notes };
+    return { outcome, notes, footprint };
   }
-  return { outcome, notes, reason: stderr.trim() || defaultOutcomeReason(outcome) };
+  return { outcome, notes, footprint, reason: stderr.trim() || defaultOutcomeReason(outcome) };
 }
 
 async function readNotes(path: string): Promise<ProbeRunnerNotes | undefined> {

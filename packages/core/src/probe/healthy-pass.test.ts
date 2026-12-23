@@ -284,6 +284,16 @@ describe('run details', () => {
       ['baseline', ['grep -q healthy a.txt']],
       ['sweep', ['grep -q healthy a.txt']],
     ]);
-    expect(green?.runs.every(run => run.durationMs > 0)).toBe(true);
+    expect(green?.runs.every(run => run.durationMs > 0 && (run.footprint?.cpuSeconds ?? 0) > 0)).toBe(true);
+    expect(details.footprint?.cpuSeconds).toBeGreaterThan(0);
+  }, 60_000);
+
+  test('a matrix that does not fit in memory runs one probe at a time instead', async () => {
+    const run = await sweep({}, { maxMemoryMb: 1 });
+
+    expect(run.verdicts).toEqual([...ALL_GOOD]);
+    expect(run.details.memoryLimitMb).toBe(1);
+    const spans = run.spans.toSorted((left, right) => left.startedAt - right.startedAt);
+    expect(spans.every((span, index) => index === 0 || span.startedAt >= (spans[index - 1]?.endedAt ?? 0))).toBe(true);
   }, 60_000);
 });

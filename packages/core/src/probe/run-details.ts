@@ -1,5 +1,6 @@
 import type { ProbeFeatureIdentity } from '@cyanprint/contracts';
 import { sha256 } from '../util';
+import type { Footprint } from './footprint';
 import { featureLabel, type ProbeSource, type ResolvedFeatureProbes } from './matrix';
 import { identifyProbeCode, type ProbeCode } from './probe-code';
 
@@ -16,6 +17,7 @@ export type ProbeExecutionSpan = {
   endedAt: number;
   /** Commands the probe ran; absent when it was killed. */
   commands?: string[];
+  footprint?: Footprint;
 };
 
 /**
@@ -29,6 +31,10 @@ export type ProbeExecutionSpan = {
  */
 export type ProbeRunDetails = {
   parallelism: number;
+  /** Most memory the probes running at once were expected to need together; absent when nothing limited it. */
+  memoryLimitMb?: number;
+  /** Every probe plus the engine; memory and processes at their fullest moment. */
+  footprint?: Footprint;
   totalMs: number;
   /** Snapshot and `setup.pre`, before the first probe. */
   setupMs: number;
@@ -51,6 +57,7 @@ export type ProbeRunDetails = {
         startedMs: number;
         durationMs: number;
         commands?: string[];
+        footprint?: Footprint;
       }>;
     }
   >;
@@ -73,6 +80,8 @@ export async function buildRunDetails(args: {
   spans: ProbeExecutionSpan[];
   startedAt: number;
   parallelism: number;
+  memoryLimitMb?: number;
+  footprint?: Footprint;
   setupMs: number;
   endSweepMs?: number;
   trackedTree?: string;
@@ -103,12 +112,15 @@ export async function buildRunDetails(args: {
             startedMs: span.startedAt - args.startedAt,
             durationMs: span.endedAt - span.startedAt,
             ...(span.commands ? { commands: span.commands } : {}),
+            ...(span.footprint ? { footprint: span.footprint } : {}),
           })),
       };
     }),
   );
   return {
     parallelism: args.parallelism,
+    ...(args.memoryLimitMb === undefined ? {} : { memoryLimitMb: args.memoryLimitMb }),
+    ...(args.footprint ? { footprint: args.footprint } : {}),
     totalMs: Date.now() - args.startedAt,
     setupMs: args.setupMs,
     ...(args.endSweepMs === undefined ? {} : { endSweepMs: args.endSweepMs }),
