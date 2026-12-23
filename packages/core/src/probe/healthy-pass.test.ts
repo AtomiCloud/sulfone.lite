@@ -53,8 +53,8 @@ async function run(healthy: HealthyMode, define: Case, options: ProbeExecutionOp
     await writeFile(
       join(source, 'probes', `${name}.ts`),
       `export default { contractVersion: 1, ${extra} probes: [
-        { name: 'green', description: 'd', kind: 'baseline', timeoutMs: ${timeoutMs}, async run(repo) { ${bodies.baseline ?? runGate(gate, 'r.exitCode !== 0')} } },
-        { name: 'red', description: 'd', kind: 'mutation', async run(repo) { ${bodies.mutation ?? sabotage(name)} } },
+        { name: 'green', description: 'd', kind: 'baseline', timeoutMs: ${timeoutMs}, async run(repo, ctx) { ${bodies.baseline ?? runGate(gate, 'r.exitCode !== 0')} } },
+        { name: 'red', description: 'd', kind: 'mutation', async run(repo, ctx) { ${bodies.mutation ?? sabotage(name)} } },
       ] };\n`,
       'utf8',
     );
@@ -183,6 +183,14 @@ describe.each(['safe', 'fast'] as const)('healthy mode %s', mode => {
   });
 });
 
+/** Set or read an extended attribute of the sandbox's file `x` with the C library: not every machine has a tool for it. */
+const attribute = (call: 'set' | 'get') =>
+  `const { dlopen, ptr } = await import('bun:ffi');
+   const args = ['cstring', 'cstring', 'ptr', 'u64', 'i32'];
+   const { symbols } = dlopen('libc.so.6', { setxattr: { args, returns: 'i32' }, getxattr: { args: args.slice(0, 4), returns: 'i64' } });
+   const found = Number(symbols.${call}xattr(Buffer.from(ctx.sandboxPath + '/x\\0'), Buffer.from('user.test\\0'), ptr(Buffer.from('v')), 1${call === 'set' ? ', 0' : ''}));`;
+const otherGroup = process.getgroups?.().find(group => group !== process.getgid?.());
+
 /**
  * What one feature leaves in the repo and another one trips over. `safe` runs the healthy
  * probes one after the other in one real sandbox, as the reference does; `fast` never does.
@@ -222,6 +230,30 @@ const LEFTOVERS: Array<[string, Case]> = [
     }),
   ],
   ['a mode', () => ({ a: { gate: 'chmod 600 a.txt' }, b: { gate: 'test $(stat -c %a a.txt) != 600' } })],
+  ...(otherGroup === undefined
+    ? []
+    : ([
+        [
+          'a group',
+          () => ({
+            a: { gate: `chgrp ${otherGroup} a.txt` },
+            b: { gate: 'test $(stat -c %g a.txt) = $(stat -c %g b.txt)' },
+          }),
+        ],
+      ] satisfies typeof LEFTOVERS)),
+  ...(process.platform !== 'linux'
+    ? []
+    : ([
+        [
+          'an extended attribute',
+          () => ({
+            a: {
+              baseline: `await repo.write('x', 'x'); ${attribute('set')} if (found !== 0) throw new Error('not set');`,
+            },
+            b: { baseline: `${attribute('get')} if (found >= 0) throw new Error('it is there');` },
+          }),
+        ],
+      ] satisfies typeof LEFTOVERS)),
   ['a hard link', () => ({ a: { gate: 'ln -f a.txt link' }, b: { gate: 'test $(stat -c %h a.txt) = 1' } })],
   [
     'something that depends on earlier leftovers',
