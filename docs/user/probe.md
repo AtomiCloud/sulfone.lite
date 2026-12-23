@@ -80,7 +80,7 @@ They can also be stricter: a check that needs what another feature left in the p
 What makes the first two rarer:
 
 - `runsAlone: true` in the probe definition of a feature that needs something outside the repo to itself. In `safe` and `fast` nothing then runs next to its probes.
-- Running as root on Linux with the run directory (`CYANPRINT_RUN_DIR`) outside `/tmp`. Healthy features side by side then each have a `/tmp` and `TMPDIR` of their own the first time, and the end sweep sees what all of them left there. Mutations use the machine's. Otherwise `controls.healthy.sharedTmp` says why not. A daemon always sees the machine's own `/tmp`.
+- Running as root on Linux with the run directory (`CYANPRINT_RUN_DIR`) outside `/tmp`. Healthy features side by side then each have a `/tmp` and `TMPDIR` of their own the first time, and the end sweep sees what all of them left there. Mutations use the machine's. Otherwise `controls.healthy.sharedTmp` says why not. A daemon always sees the machine's own `/tmp`, and a socket that was already there may not answer.
 
 So let the reference judge every night on projects that changed, and before every release, and compare:
 

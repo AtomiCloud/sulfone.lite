@@ -28,29 +28,36 @@ describe('--report', () => {
       ],
       { stdout: 'pipe', stderr: 'pipe' },
     );
-  const gate = (body: string) =>
+  const gate = (body: string, extra = '') =>
     writeFile(
       join(root, 'source', 'probes', 'a.ts'),
-      `export default { contractVersion: 1, probes: [{ name: 'green', description: 'd', kind: 'baseline', async run(repo) { ${body} } }] };\n`,
+      `export default { contractVersion: 1, ${extra} probes: [{ name: 'green', description: 'd', kind: 'baseline', async run(repo) { ${body} } }] };\n`,
     );
   const reports = async () => (await readdir(root)).filter(name => name.startsWith('report'));
 
-  test('a run that was killed leaves no earlier report', async () => {
-    await gate('');
-    expect(await probe().exited).toBe(0);
-    expect((await Bun.file(report).json()).counts.proven).toBe(1);
+  test.each<[string, (started: string) => Promise<unknown>]>([
+    ['probe', file => gate(`await Bun.write(${JSON.stringify(file)}, ''); await Bun.sleep(30_000);`)],
+    ['setup', file => gate('', `setup: { pre: [${JSON.stringify(`touch ${file}; sleep 30`)}] },`)],
+  ])(
+    'a run that was killed in a %s leaves no earlier report',
+    async (during, define) => {
+      await gate('');
+      expect(await probe().exited).toBe(0);
+      expect((await Bun.file(report).json()).counts.proven).toBe(1);
 
-    const started = join(root, 'started');
-    await gate(`await Bun.write(${JSON.stringify(started)}, ''); await Bun.sleep(30_000);`);
-    const killed = probe();
-    for (let i = 0; i < 200 && !(await Bun.file(started).exists()); i++) {
-      await Bun.sleep(100);
-    }
-    killed.kill('SIGTERM');
+      const started = join(root, `started-${during}`);
+      await define(started);
+      const killed = probe();
+      for (let i = 0; i < 200 && !(await Bun.file(started).exists()); i++) {
+        await Bun.sleep(100);
+      }
+      killed.kill('SIGTERM');
 
-    expect(await killed.exited).toBe(143);
-    expect(await reports()).toEqual([]);
-  }, 60_000);
+      expect(await killed.exited).toBe(143);
+      expect(await reports()).toEqual([]);
+    },
+    60_000,
+  );
 
   test('a run that was refused leaves no earlier report', async () => {
     await writeFile(report, '{}');
@@ -80,6 +87,13 @@ describe('--report', () => {
     )({ a: 1 });
     expect(await readlink(link)).toBe(report);
     expect(await Bun.file(report).json()).toEqual({ a: 1 });
+
+    await rm(report);
+    await (
+      await startReport(link)
+    )({ a: 2 });
+    expect(await readlink(link)).toBe(report);
+    expect(await Bun.file(report).json()).toEqual({ a: 2 });
 
     await (
       await startReport('/dev/null')

@@ -92,6 +92,12 @@ describe('--compare', () => {
     expect(missing.stderr).toContain('local/tpl#a x: caught there, not run here');
   }, 60_000);
 
+  test('an unknown --healthy is refused, also with nothing to probe', async () => {
+    const args = ['probe', join(root, 'repo'), '--template', join(root, 'template'), '--healthy', 'none'];
+
+    expect(await Bun.spawn(['bun', MAIN, ...args], { stdout: 'ignore', stderr: 'ignore' }).exited).not.toBe(0);
+  }, 60_000);
+
   test('a file that is no report is refused', async () => {
     await writeFile(join(root, 'other.json'), '{}');
 

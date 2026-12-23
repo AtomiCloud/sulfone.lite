@@ -108,6 +108,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
   }
 
   const controlsMode = parseChoice('controls', PROBE_CONTROLS_MODES, flagString(flags, 'controls')) ?? 'full';
+  const healthy = parseChoice('healthy', HEALTHY_MODES, flagString(flags, 'healthy'));
   let probeSources: ProbeSourcesInput;
   let features: ProbeFeatureIdentity[];
   if (probesFlag && featuresFlag) {
@@ -169,7 +170,7 @@ export async function probeCommand(argv: string[]): Promise<void> {
     timeoutMs: parseTimeoutSeconds(flagString(flags, 'timeout')),
     keepSandboxes: flagBool(flags, 'keep-sandbox'),
     controls: controlsMode,
-    healthy: parseChoice('healthy', HEALTHY_MODES, flagString(flags, 'healthy')),
+    healthy,
   };
 
   const result = await runProbeMatrix({ repoPath, probeSources, features, selection, options });

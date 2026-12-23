@@ -209,6 +209,7 @@ export async function runDetachedCommand(args: {
       clearTimeout(timer);
     }
     release?.();
+    await holdWhileTerminating();
   }
 }
 

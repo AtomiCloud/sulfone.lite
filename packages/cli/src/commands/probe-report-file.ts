@@ -1,4 +1,4 @@
-import { realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 /**
@@ -7,9 +7,9 @@ import { resolve } from 'node:path';
  */
 export async function startReport(file: string): Promise<(payload: unknown) => Promise<void>> {
   const target = await realpath(file).catch(() => resolve(file));
-  const existing = await stat(target).catch(() => undefined);
+  const existing = await lstat(target).catch(() => undefined);
   if (existing && !existing.isFile()) {
-    // `/dev/stdout`, a pipe: nothing to remove, nothing to rename onto.
+    // `/dev/stdout`, a pipe, a link to a file that is not there: nothing to remove, or to rename onto.
     return payload => writeFile(target, JSON.stringify(payload, null, 2), 'utf8');
   }
   await rm(target, { force: true });

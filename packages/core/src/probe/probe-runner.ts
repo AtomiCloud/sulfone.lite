@@ -101,6 +101,7 @@ async function loadProbe(payload: ProbeRunnerPayload): Promise<Probe> {
  * still spawns this file directly and runs the `import.meta.main` block below.
  */
 export async function runProbeRunner(raw: string | undefined): Promise<number> {
+  exitWithParent();
   if (!raw) {
     console.error('probe-runner: missing payload argument');
     return RUNNER_EXIT.engineFailed;
@@ -117,7 +118,6 @@ export async function runProbeRunner(raw: string | undefined): Promise<number> {
     return RUNNER_EXIT.engineFailed;
   }
 
-  exitWithParent();
   if (Number.isFinite(payload.timeoutMs) && payload.timeoutMs > 0) {
     armSelfDeadline(payload.timeoutMs);
   }

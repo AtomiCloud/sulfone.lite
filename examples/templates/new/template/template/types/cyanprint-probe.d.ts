@@ -137,8 +137,9 @@ export type ProbeDefinition = {
   sandbox?: ProbeSandboxConfig;
   setup?: ProbeSetupConfig;
   /**
-   * Nothing else runs next to this feature's probes. For what no sandbox separates: a
-   * fixed port, a daemon, a tool cache in the home directory.
+   * With `--healthy safe` or `fast`, nothing else runs next to this feature's probes. The default
+   * mode ignores it. For what no sandbox separates: a fixed port, a daemon, a tool cache in the
+   * home directory.
    */
   runsAlone?: boolean;
   probes: Probe[];
