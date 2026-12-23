@@ -52,7 +52,7 @@ A red gate only counts as `caught` if nothing else can have turned it red.
 | `hash-sweep`     | the same, unless the mutation restored its sandbox byte for byte | end sweep               |
 | `sweep-only`     | nothing                                                          | end sweep               |
 
-The **end sweep** runs every healthy probe once more. If one is red then, the report's `controls.ledger` becomes `untrusted` and no verdict of that run may be relied on.
+The **end sweep** runs every healthy probe once more. If one is red then, or no longer applies though it did before the mutations, the report's `controls.ledger` becomes `untrusted` and no verdict of that run may be relied on.
 
 ### Healthy modes
 
