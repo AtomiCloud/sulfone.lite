@@ -1,5 +1,6 @@
 import type { ProbeFeatureIdentity, ProbeRunReport } from '@cyanprint/contracts';
 import { CyanError, problem } from '@cyanprint/contracts';
+import type { ProbeControlsRecord } from './controls';
 import { executeProbeMatrix, type ProbeExecutionOptions, type ProbeRunRecord } from './executor';
 import { buildProbeRunReport } from './manifest';
 import type { ResolvedFeatureProbes } from './matrix';
@@ -40,6 +41,8 @@ export type ProbeMatrixRunResult = {
   runs: ProbeRunRecord[];
   /** Retained snapshot path (only when `options.keepSandboxes`). */
   snapshotPath?: string;
+  /** How mutations were validated, and whether the ledger may be trusted. */
+  controls: ProbeControlsRecord;
 };
 
 /**
@@ -90,6 +93,7 @@ export async function runProbeMatrix(args: {
     report: buildProbeRunReport(selected, execution.verdicts, execution.reasons),
     runs: execution.runs,
     snapshotPath: execution.snapshotPath,
+    controls: execution.controls,
   };
 }
 
