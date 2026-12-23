@@ -1,4 +1,4 @@
-import { mkdirSync, statSync } from 'node:fs';
+import { chmodSync, mkdirSync, statSync } from 'node:fs';
 import { lstat, readdir, readFile, readlink, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { sha256 } from '../util';
@@ -24,6 +24,7 @@ const SAFE_PATH = /^[\w./@+-]+$/;
 const MAX_LAYERS = 400;
 
 export class PrivateTmp {
+  private created = 0;
   private readonly layers = new Map<string, Layer>();
   private published: Array<[sandbox: string, layer: Layer]> = [];
   private seen: Promise<Set<string>> | undefined;
@@ -81,11 +82,13 @@ export class PrivateTmp {
   wrap(sandbox: string, feature: string, argv: string[]): string[] {
     let layer = this.layers.get(sandbox);
     if (!layer) {
-      layer = { directory: `tmp/${this.layers.size}`, feature, startedMs: Date.now() };
+      layer = { directory: `tmp/${this.created}`, feature, startedMs: Date.now() };
+      this.created += 1;
       this.layers.set(sandbox, layer);
       for (const [index, directory] of this.directories.entries()) {
         const upper = join(this.engineRoot, layer.directory, `${index}`);
-        mkdirSync(upper, { recursive: true, mode: statSync(directory).mode & 0o7777 });
+        mkdirSync(upper, { recursive: true });
+        chmodSync(upper, statSync(directory).mode & 0o7777);
         mkdirSync(`${upper}w`);
       }
     }
@@ -95,7 +98,14 @@ export class PrivateTmp {
       const lower = [...below.toReversed().map(each => `${each}/${index}`), directory].join(':');
       return `mount -t overlay -o lowerdir=${lower},upperdir=${own}/${index},workdir=${own}/${index}w overlay ${directory}`;
     });
-    const script = `(cd ${this.engineRoot} && ${mounts.join(' && ')}) && exec "$@"`;
+    // Not every `unshare` detaches the new namespace from the machine's (toybox does not), and a mount
+    // would then cover the machine's own `/tmp`: detach it here, and mount nothing unless that worked.
+    const script = [
+      'mount -o rprivate none /',
+      '! grep -q " shared:" /proc/self/mountinfo',
+      `(cd ${this.engineRoot} && ${mounts.join(' && ')})`,
+      'exec "$@"',
+    ].join(' && ');
     return ['unshare', '--mount', '--', 'sh', '-c', script, 'sh', ...argv];
   }
 

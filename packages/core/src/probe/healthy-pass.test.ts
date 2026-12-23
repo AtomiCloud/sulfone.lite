@@ -1,5 +1,6 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { exists } from '../util';
@@ -387,6 +388,7 @@ describe('healthy probes run in parallel, feature by feature', () => {
 describe.skipIf(process.getuid?.() !== 0)('as root, every sandbox has a private /tmp', () => {
   let sandboxRoot: string;
   let name: string;
+  const machineMounts = process.platform === 'linux' ? readFileSync('/proc/self/mountinfo', 'utf8') : '';
 
   beforeAll(async () => {
     // Not below `/tmp` itself, like the engine's own default.
@@ -395,6 +397,9 @@ describe.skipIf(process.getuid?.() !== 0)('as root, every sandbox has a private 
   });
   beforeEach(() => {
     name = `/tmp/cyanprint-private-tmp-${process.pid}-${cases}`;
+  });
+  afterEach(async () => {
+    expect(await readFile('/proc/self/mountinfo', 'utf8')).toBe(machineMounts);
   });
   afterAll(async () => {
     await rm(sandboxRoot, { recursive: true, force: true });
