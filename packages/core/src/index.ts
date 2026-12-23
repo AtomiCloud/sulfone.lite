@@ -6,6 +6,7 @@ export * from './create/create-project';
 export * from './manifest/load-manifest';
 export * from './merge/resolve-layers';
 export * from './probe/builtins';
+export * from './probe/controls';
 export * from './probe/declared-features';
 export * from './probe/executor';
 export * from './probe/features';

@@ -924,3 +924,19 @@ function neutralGitEnvironment(): Record<string, string> {
     GIT_CONFIG_SYSTEM: '/dev/null',
   };
 }
+
+/**
+ * Read-only git query against an engine-owned sandbox: its text output, or undefined
+ * when git fails (no repository there, no git). `GIT_OPTIONAL_LOCKS=0` keeps a query
+ * from refreshing — and so rewriting — the index it reads.
+ */
+export async function gitTextOrUndefined(cwd: string, cliArgs: string[]): Promise<string | undefined> {
+  try {
+    const { stdout, exitCode } = await spawnGit(cwd, cliArgs, {
+      env: { ...neutralGitEnvironment(), GIT_OPTIONAL_LOCKS: '0' },
+    });
+    return exitCode === 0 ? new TextDecoder().decode(stdout) : undefined;
+  } catch {
+    return undefined;
+  }
+}

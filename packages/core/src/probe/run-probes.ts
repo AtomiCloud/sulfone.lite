@@ -1,6 +1,8 @@
 import type { ProbeFeatureIdentity, ProbeRunReport } from '@cyanprint/contracts';
 import { CyanError, problem } from '@cyanprint/contracts';
-import { executeProbeMatrix, type ProbeExecutionOptions, type ProbeRunRecord } from './executor';
+import type { ProbeControlsRecord } from './controls';
+import type { ProbeExecutionOptions, ProbeRunRecord } from './executor';
+import { executeMatrix } from './healthy-pass';
 import { buildProbeRunReport } from './manifest';
 import type { ResolvedFeatureProbes } from './matrix';
 import { resolveProbesForTemplate, resolveProbesFromSource, type ProbeOverrideInput } from './resolve';
@@ -40,6 +42,8 @@ export type ProbeMatrixRunResult = {
   runs: ProbeRunRecord[];
   /** Retained snapshot path (only when `options.keepSandboxes`). */
   snapshotPath?: string;
+  /** How mutations were validated, and whether the ledger may be trusted. */
+  controls: ProbeControlsRecord;
 };
 
 /**
@@ -85,11 +89,12 @@ export async function runProbeMatrix(args: {
         })
       : await resolveProbesFromSource({ sourceDir: args.probeSources.dir, features: args.features });
   const selected = args.selection ? applyProbeSelection(resolved, args.selection) : resolved;
-  const execution = await executeProbeMatrix({ repoPath: args.repoPath, features: selected, options: args.options });
+  const execution = await executeMatrix({ repoPath: args.repoPath, features: selected, options: args.options });
   return {
     report: buildProbeRunReport(selected, execution.verdicts, execution.reasons),
     runs: execution.runs,
     snapshotPath: execution.snapshotPath,
+    controls: execution.controls,
   };
 }
 

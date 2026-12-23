@@ -46,6 +46,13 @@ function onTerminationSignal(signal: NodeJS.Signals): void {
   );
 }
 
+/** Never returns once a signal is ending the engine: what a killed probe says is no result to report. */
+export async function holdWhileTerminating(): Promise<void> {
+  if (shuttingDown) {
+    await new Promise<never>(() => {});
+  }
+}
+
 const onSigint = () => onTerminationSignal('SIGINT');
 const onSigterm = () => onTerminationSignal('SIGTERM');
 
@@ -202,6 +209,7 @@ export async function runDetachedCommand(args: {
       clearTimeout(timer);
     }
     release?.();
+    await holdWhileTerminating();
   }
 }
 

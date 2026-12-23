@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import type { ProbeFeatureIdentity } from '@cyanprint/contracts';
 import { OUTCOME_BY_EXIT, PROBE_RUNNER_SUBCOMMAND, type ProbeOutcome } from './probe-runner-protocol';
-import { collectPipe, drainPipe, killProcessTree, trackProcessGroup } from './spawn';
+import { collectPipe, drainPipe, holdWhileTerminating, killProcessTree, trackProcessGroup } from './spawn';
 import type { ProbeSource } from './matrix';
 
 // The outcome vocabulary and exit-code mapping live in `probe-runner-protocol.ts`,
@@ -69,6 +69,8 @@ export async function runProbeInSubprocess(args: {
   probeName: string;
   sandboxPath: string;
   timeoutMs: number;
+  /** Puts something in front of the runner that replaces itself with it. */
+  wrap?: (argv: string[]) => string[];
 }): Promise<ProbeProcessResult> {
   const payload = JSON.stringify({
     source: args.source,
@@ -77,7 +79,8 @@ export async function runProbeInSubprocess(args: {
     sandboxPath: args.sandboxPath,
     timeoutMs: args.timeoutMs,
   });
-  const proc = Bun.spawn(runnerSpawnArgs(payload), {
+  const runner = runnerSpawnArgs(payload);
+  const proc = Bun.spawn(args.wrap?.(runner) ?? runner, {
     stdin: 'ignore',
     stdout: 'ignore',
     stderr: 'pipe',
@@ -126,6 +129,7 @@ export async function runProbeInSubprocess(args: {
     }
     release();
   }
+  await holdWhileTerminating();
 
   if (timedOut) {
     return { outcome: 'timeout', reason: `probe timed out after ${args.timeoutMs}ms` };

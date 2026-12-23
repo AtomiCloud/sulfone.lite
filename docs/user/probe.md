@@ -37,8 +37,57 @@ cyanprint probe --template ./my-template --update-manifest
   - **Repos generated before per-install attribution:** older `.cyan_state.yaml` files carry only the flat feature union, so declaration mode falls back to intersecting it with the install's re-derived features and can attribute a dropped feature only when it cannot be a sibling install's (the probed template's own ref, or a single-install repo). In that legacy fallback a dependency's drifted-away feature in a multi-install repo is scoped out silently. One `cyanprint update` of the repo backfills the per-install attribution and closes that gap.
 - **Explicit-source mode** (`--probes` + `--features`): both inputs are yours; features match the source's `probes/<name>.ts` directly. The run asserts nothing about any template's declared promises, so the manifest gate is skipped. `--features` is a JSON array of `{"template":"owner/name","name":"feature"}` identities (bare names allowed when the probe source is a template dir).
 - `--feature` / `--probe` select subsets (a selected mutation implicitly includes its feature's baselines). Selection output is labelled `selection` — it is a debug view, never matrix results; verdict parity between the two entry points is defined over full matrices only.
-- `--parallel <n>` bounds concurrent matrix runs; `--timeout <seconds>` sets the default per-probe timeout (`setup.pre`/`setup.post` commands have their own, longer timeout: 10 minutes, or `--timeout` when that is longer); `--keep-sandbox` retains the snapshot and per-run sandboxes (paths printed); `--report <file>` / `--json` emit the machine-readable run report.
-- Exit code 1 on any `missed` or `broken` verdict, or any hard error.
+- `--parallel <n>` bounds concurrent matrix runs; `--timeout <seconds>` sets the default per-probe timeout (`setup.pre`/`setup.post` commands have their own, longer timeout: 10 minutes, or `--timeout` when that is longer); `--keep-sandbox` retains the snapshot and per-run sandboxes (paths printed); `--report <file>` / `--json` emit the machine-readable run report. A run removes the file at `--report` when it starts and writes it when it is complete, so a run that was killed leaves no report: treat a missing one as failed.
+- `--controls <mode>` picks how a `caught` verdict is shown to be the sabotage's doing, and `--healthy <mode>` how the healthy probes run (both below).
+- `--compare <file>` fails on every verdict that is not the same as in an earlier `--report` file, and lists them.
+- Exit code 1 on any `missed` or `broken` verdict, an `untrusted` ledger, a difference found by `--compare`, or any hard error.
+
+### Controls
+
+A red gate only counts as `caught` if nothing else can have turned it red.
+
+| `--controls`     | After each mutation                                              | After the last mutation |
+| ---------------- | ---------------------------------------------------------------- | ----------------------- |
+| `full` (default) | every other feature's healthy probes run on the sabotaged tree   | —                       |
+| `hash-sweep`     | the same, unless the mutation restored its sandbox byte for byte | end sweep               |
+| `sweep-only`     | nothing                                                          | end sweep               |
+
+The **end sweep** runs every healthy probe once more. If one is red then, the report's `controls.ledger` becomes `untrusted` and no verdict of that run may be relied on.
+
+### Healthy modes
+
+With `--controls sweep-only` the healthy probes run twice: next to the mutations, and in the end sweep.
+
+| `--healthy`            | Next to the mutations                    | End sweep                                |
+| ---------------------- | ---------------------------------------- | ---------------------------------------- |
+| `one-by-one` (default) | one after the other in one sandbox       | one after the other in one fresh sandbox |
+| `safe`                 | side by side, a sandbox for each feature | one after the other in one fresh sandbox |
+| `fast`                 | side by side, a sandbox for each feature | side by side, a sandbox for each feature |
+
+`one-by-one` is the reference. In the other two, a healthy probe that was red in any of its runs is `broken`, and nothing takes that back. They fall back to the reference, and `controls.healthy.because` says why, with `--parallel 1` and with any `setup.post`.
+
+`one-by-one` stays the default and the judge. The other two answer sooner, and can miss faults it finds:
+
+- **`safe` and `fast`** can miss a fault that depends on
+  - the order or timing of the checks,
+  - something outside the project: a cache in the home directory, a daemon, a port, `/tmp`,
+  - the sandbox's path,
+  - what one check leaves in the project, if that hurts another check only before the mutations are done.
+- **`fast`** can also miss any fault where one check trips over what another check left in the project.
+
+They can also be stricter: a check that needs what another feature left in the project is `broken`.
+
+What makes the first two rarer:
+
+- `runsAlone: true` in the probe definition of a feature that needs something outside the repo to itself. In `safe` and `fast` nothing then runs next to its probes.
+- Running as root on Linux with the run directory (`CYANPRINT_RUN_DIR`) outside `/tmp`. Healthy features side by side then each have a `/tmp` and `TMPDIR` of their own the first time, and the end sweep sees what all of them left there. Mutations use the machine's. Otherwise `controls.healthy.sharedTmp` says why not. A daemon always sees the machine's own `/tmp`, and a socket that was already there may not answer.
+
+So let the reference judge every night on projects that changed, and before every release, and compare:
+
+```bash
+cyanprint probe ./my-app --template ./my-template --controls sweep-only --healthy fast --report fast.json
+cyanprint probe ./my-app --template ./my-template --controls sweep-only --compare fast.json
+```
 
 ## Test-flow probe tier
 

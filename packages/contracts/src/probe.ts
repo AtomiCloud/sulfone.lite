@@ -159,6 +159,12 @@ export type ProbeDefinition = {
   contractVersion: number;
   sandbox?: ProbeSandboxConfig;
   setup?: ProbeSetupConfig;
+  /**
+   * With `--healthy safe` or `fast`, nothing else runs next to this feature's probes. The default
+   * mode ignores it. For what no sandbox separates: a fixed port, a daemon, a tool cache in the
+   * home directory.
+   */
+  runsAlone?: boolean;
   probes: Probe[];
 };
 
@@ -209,6 +215,7 @@ export const ProbeDefinitionSchema: z.ZodType<ProbeDefinition> = z
     contractVersion: z.number().int().positive(),
     sandbox: ProbeSandboxConfigSchema.optional(),
     setup: ProbeSetupConfigSchema.optional(),
+    runsAlone: z.boolean().optional(),
     // Probe names must be unique within a definition: verdicts, the run matrix,
     // and the manifest all key a probe by `(template, feature, name)`, so two
     // probes sharing a name would silently overwrite each other's verdicts (an

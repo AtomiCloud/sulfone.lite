@@ -12,6 +12,17 @@ import {
   type ProbeRunPlan,
   type ResolvedFeatureProbes,
 } from './matrix';
+import {
+  NOTHING_TO_SWEEP,
+  settleEndSweep,
+  type HealthyMode,
+  type ProbeControlsMode,
+  type ProbeControlsRecord,
+  type ProbeEndSweep,
+  type ProbeHashGuard,
+  type ProbeSweepFailure,
+} from './controls';
+import { captureTreeIntegrity, describeTreeIntegrityDifference, type TreeIntegrity } from './tree-integrity';
 
 /** Engine default per-probe timeout (FR10); per-probe `timeoutMs` overrides it. */
 export const DEFAULT_PROBE_TIMEOUT_MS = 120_000;
@@ -48,12 +59,18 @@ export type ProbeExecutionOptions = {
   keepSandboxes?: boolean;
   /** Parent directory for the engine-managed sandbox tree. */
   sandboxRoot?: string;
+  /** How mutations are validated (default `full`); see {@link ProbeControlsMode}. */
+  controls?: ProbeControlsMode;
+  /** How the healthy probes run (default `one-by-one`); see {@link HealthyMode}. Read by `executeMatrix`. */
+  healthy?: HealthyMode;
 };
+
+export type ProbeRole = 'baseline' | 'mutation' | 'control' | 'sweep';
 
 /** A probe execution interval, for overlap/serialization assertions (AC11). */
 export type ProbeExecutionSpan = {
   runIndex: number;
-  role: 'baseline' | 'mutation' | 'control';
+  role: ProbeRole;
   feature: string;
   probe: string;
   startedAt: number;
@@ -62,7 +79,9 @@ export type ProbeExecutionSpan = {
 
 export type ProbeRunRecord = {
   runIndex: number;
-  kind: 'baseline' | 'mutation';
+  kind: 'baseline' | 'mutation' | 'sweep';
+  /** The one feature whose healthy probes ran; absent when all of them did. */
+  feature?: string;
   mutation?: { feature: string; probe: string };
   /** Present only when `keepSandboxes` retained the run's sandbox. */
   sandboxPath?: string;
@@ -79,6 +98,8 @@ export type ProbeMatrixExecution = {
   spans: ProbeExecutionSpan[];
   /** The retained snapshot path (only when `keepSandboxes`). */
   snapshotPath?: string;
+  /** How the mutations were validated, and whether the ledger may be trusted. */
+  controls: ProbeControlsRecord;
 };
 
 /**
@@ -99,6 +120,8 @@ export async function executeProbeMatrix(args: {
   const config = mergeProbeRunConfig(args.features);
   const defaultTimeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
 
+  const controls: ProbeControlsRecord = { mode: options.controls ?? 'full', ledger: 'trusted', hashGuards: [] };
+
   let source;
   try {
     source = await prepareProbeSandboxSource({
@@ -113,11 +136,21 @@ export async function executeProbeMatrix(args: {
       // setup.pre failed: every run is affected, so every probe is `broken`.
       const verdicts = allBrokenVerdicts(runs);
       const reason = setupReason(error);
+      if (controls.mode !== 'full') {
+        // Every verdict is already `broken`: there is nothing left for a sweep to vouch for.
+        controls.endSweep = {
+          runIndex: runs.length,
+          ran: false,
+          skipped: `setup.pre failed: ${error.message}`,
+          failures: [],
+        };
+      }
       return {
         verdicts,
         reasons: new Map([...verdicts.keys()].map(key => [key, reason])),
         runs: [],
         spans: [],
+        controls,
       };
     }
     throw error;
@@ -150,6 +183,7 @@ export async function executeProbeMatrix(args: {
           reasons,
           spans,
           options,
+          controls,
           baseline,
         });
         runRecords.push({ ...record, runIndex, kind: run.kind, startedAt, endedAt: Date.now() });
@@ -162,6 +196,9 @@ export async function executeProbeMatrix(args: {
         }
       }
     });
+    if (controls.mode !== 'full' && !failed) {
+      settleEndSweep(controls, await executeEndSweep({ source, runs, defaultTimeoutMs, spans, options, runRecords }));
+    }
   } finally {
     if (options.keepSandboxes) {
       // Retained sandboxes are evidence for a human to read after this process is gone,
@@ -183,11 +220,62 @@ export async function executeProbeMatrix(args: {
     runs: runRecords,
     spans,
     snapshotPath: options.keepSandboxes ? source.snapshotPath : undefined,
+    controls,
   };
 }
 
-async function executeRun(args: {
-  source: Awaited<ReturnType<typeof prepareProbeSandboxSource>>;
+type SandboxSource = Awaited<ReturnType<typeof prepareProbeSandboxSource>>;
+
+/** Every baseline probe once more, in one fresh sandbox, after the whole matrix finished. */
+async function executeEndSweep(args: {
+  source: SandboxSource;
+  runs: ProbeRunPlan[];
+  defaultTimeoutMs: number;
+  spans: ProbeExecutionSpan[];
+  options: ProbeExecutionOptions;
+  runRecords: ProbeRunRecord[];
+}): Promise<ProbeEndSweep> {
+  const runIndex = args.runs.length;
+  const baselines = args.runs.flatMap(run => (run.kind === 'baseline' ? run.baselines : []));
+  if (baselines.length === 0 || !args.runs.some(run => run.kind === 'mutation')) {
+    return { runIndex, ran: false, skipped: NOTHING_TO_SWEEP, failures: [] };
+  }
+  const startedAt = Date.now();
+  let sandbox;
+  try {
+    sandbox = await args.source.createRun();
+  } catch (error) {
+    return { runIndex, ran: false, skipped: error instanceof Error ? error.message : String(error), failures: [] };
+  }
+  const failures: ProbeSweepFailure[] = [];
+  try {
+    for (const planned of baselines) {
+      const result = await executeProbe(planned, 'sweep', { ...args, runIndex, sandbox: sandbox.path });
+      if (baselineVerdict(result.outcome) === 'broken') {
+        failures.push({
+          feature: featureLabel(planned.feature),
+          probe: planned.probe.name,
+          reason: result.reason ?? result.outcome,
+        });
+      }
+    }
+  } finally {
+    if (!args.options.keepSandboxes) {
+      await sandbox.dispose();
+    }
+  }
+  args.runRecords.push({
+    runIndex,
+    kind: 'sweep',
+    ...(args.options.keepSandboxes ? { sandboxPath: sandbox.path } : {}),
+    startedAt,
+    endedAt: Date.now(),
+  });
+  return { runIndex, ran: true, failures };
+}
+
+export async function executeRun(args: {
+  source: SandboxSource;
   run: ProbeRunPlan;
   runIndex: number;
   defaultTimeoutMs: number;
@@ -195,6 +283,7 @@ async function executeRun(args: {
   reasons: Map<string, ProbeVerdictReason>;
   spans: ProbeExecutionSpan[];
   options: ProbeExecutionOptions;
+  controls: ProbeControlsRecord;
   baseline: BaselineLedger;
 }): Promise<{ mutation?: { feature: string; probe: string }; sandboxPath?: string }> {
   const { run, runIndex, defaultTimeoutMs, verdicts, spans, baseline } = args;
@@ -234,6 +323,7 @@ async function executeRun(args: {
         baseline,
       });
     } else {
+      const integrity = args.controls.mode === 'hash-sweep' ? await fingerprint(sandbox.path) : undefined;
       await executeMutationRun(run, {
         runIndex,
         sandbox: sandbox.path,
@@ -242,6 +332,8 @@ async function executeRun(args: {
         reasons: args.reasons,
         spans,
         baseline,
+        controls: args.controls,
+        integrity,
       });
     }
   } finally {
@@ -255,15 +347,58 @@ async function executeRun(args: {
   return { mutation: mutationLabel, sandboxPath: args.options.keepSandboxes ? sandbox.path : undefined };
 }
 
-type RunContext = {
+type ProbeContext = {
   runIndex: number;
   sandbox: string;
   defaultTimeoutMs: number;
+  spans: ProbeExecutionSpan[];
+  /** Puts something in front of a probe's process that replaces itself with it. */
+  wrap?: (argv: string[]) => string[];
+};
+
+type RunContext = ProbeContext & {
   verdicts: Map<string, ProbeVerdict>;
   reasons: Map<string, ProbeVerdictReason>;
-  spans: ProbeExecutionSpan[];
   baseline: BaselineLedger;
 };
+
+type MutationContext = RunContext & {
+  controls: ProbeControlsRecord;
+  /** The pre-mutation fingerprint (`hash-sweep` only), or why there is none. */
+  integrity?: TreeIntegrity | { unavailable: string };
+};
+
+async function fingerprint(sandbox: string, ignoredRoots?: string[]): Promise<TreeIntegrity | { unavailable: string }> {
+  try {
+    return await captureTreeIntegrity(sandbox, { ignoredRoots });
+  } catch (error) {
+    return { unavailable: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** Did this mutation put its sandbox back byte for byte? Anything but a proven yes needs the full controls. */
+async function evaluateHashGuard(
+  run: Extract<ProbeRunPlan, { kind: 'mutation' }>,
+  ctx: MutationContext,
+): Promise<ProbeHashGuard> {
+  const startedAt = Date.now();
+  const before = ctx.integrity ?? { unavailable: 'no pre-mutation fingerprint was taken' };
+  const after = 'unavailable' in before ? before : await fingerprint(ctx.sandbox, before.skippedIgnoredRoots);
+  const conclusion: Pick<ProbeHashGuard, 'tree' | 'difference'> =
+    'unavailable' in before
+      ? { tree: 'unavailable', difference: before.unavailable }
+      : 'unavailable' in after
+        ? { tree: 'unavailable', difference: after.unavailable }
+        : after.digest === before.digest
+          ? { tree: 'clean' }
+          : { tree: 'dirty', difference: describeTreeIntegrityDifference(before, after) };
+  return {
+    runIndex: ctx.runIndex,
+    mutation: { feature: featureLabel(run.mutation.feature), probe: run.mutation.probe.name },
+    ...conclusion,
+    durationMs: Date.now() - startedAt,
+  };
+}
 
 /**
  * What the baseline run observed, shared with the (concurrent) mutation runs. The
@@ -279,7 +414,7 @@ type BaselineLedger = {
   settle: () => void;
 };
 
-function createBaselineLedger(): BaselineLedger {
+export function createBaselineLedger(): BaselineLedger {
   let settle!: () => void;
   const settled = new Promise<void>(resolve => {
     settle = resolve;
@@ -287,7 +422,7 @@ function createBaselineLedger(): BaselineLedger {
   return { outcomes: new Map(), redFeatures: new Map(), settled, settle };
 }
 
-function featureLabel(feature: { template: string; name: string }): string {
+export function featureLabel(feature: { template: string; name: string }): string {
   return `${feature.template}#${feature.name}`;
 }
 
@@ -297,7 +432,7 @@ function featureLabel(feature: { template: string; name: string }): string {
  * proof. Land those on `broken` (`baseline_failed`) — a red baseline is a failure
  * outside the experiment.
  */
-function downgradeCaughtAgainstRedBaselines(
+export function downgradeCaughtAgainstRedBaselines(
   runs: ProbeRunPlan[],
   baseline: BaselineLedger,
   verdicts: Map<string, ProbeVerdict>,
@@ -326,7 +461,10 @@ function downgradeCaughtAgainstRedBaselines(
  * ambiguity always lands on `broken`). `invalid` baselines assert nothing but do
  * not untrust the run.
  */
-async function executeBaselineRun(run: Extract<ProbeRunPlan, { kind: 'baseline' }>, ctx: RunContext): Promise<void> {
+export async function executeBaselineRun(
+  run: Extract<ProbeRunPlan, { kind: 'baseline' }>,
+  ctx: RunContext,
+): Promise<void> {
   const outcomes = new Map<string, { planned: PlannedProbe; result: ProbeProcessResult }>();
   const failures: Array<{ planned: PlannedProbe; result: ProbeProcessResult }> = [];
   for (const planned of run.baselines) {
@@ -384,14 +522,17 @@ async function executeBaselineRun(run: Extract<ProbeRunPlan, { kind: 'baseline' 
  * is a different feature and is never attributed away — its redness conservatively
  * marks the run `broken` (same-named features must never collapse across templates).
  */
-async function executeMutationRun(run: Extract<ProbeRunPlan, { kind: 'mutation' }>, ctx: RunContext): Promise<void> {
+async function executeMutationRun(
+  run: Extract<ProbeRunPlan, { kind: 'mutation' }>,
+  ctx: MutationContext,
+): Promise<void> {
   const key = probeKey(run.mutation.feature, run.mutation.probe.name);
   const result = await executeProbe(run.mutation, 'mutation', ctx);
   let verdict = mutationVerdict(result.outcome);
   let reason: ProbeVerdictReason | undefined =
     verdict === 'invalid' || verdict === 'broken' ? outcomeReason(result) : undefined;
 
-  if (verdict === 'caught' || verdict === 'missed') {
+  if ((verdict === 'caught' || verdict === 'missed') && (await needsInRunControls(run, ctx))) {
     const mutationTemplate = run.mutation.feature.template;
     const expectedImpact = new Set(run.mutation.probe.expectedImpact ?? []);
     for (const control of run.controls) {
@@ -434,6 +575,19 @@ async function executeMutationRun(run: Extract<ProbeRunPlan, { kind: 'mutation' 
   }
 }
 
+/** In-run controls always run in `full`, never in `sweep-only`, and in `hash-sweep` unless the tree is proven restored. */
+async function needsInRunControls(
+  run: Extract<ProbeRunPlan, { kind: 'mutation' }>,
+  ctx: MutationContext,
+): Promise<boolean> {
+  if (ctx.controls.mode !== 'hash-sweep') {
+    return ctx.controls.mode === 'full';
+  }
+  const guard = await evaluateHashGuard(run, ctx);
+  ctx.controls.hashGuards.push(guard);
+  return guard.tree !== 'clean';
+}
+
 /**
  * Execute one probe in an ISOLATED child process (see `probe-process.ts`). The
  * per-probe timeout is enforced from outside that process, so it is an absolute
@@ -444,11 +598,7 @@ async function executeMutationRun(run: Extract<ProbeRunPlan, { kind: 'mutation' 
  * failure (`broken`) rather than silently run in-process — production always
  * attaches a source (see `resolve.ts`); a missing one is a bug, never a verdict.
  */
-async function executeProbe(
-  planned: PlannedProbe,
-  role: 'baseline' | 'mutation' | 'control',
-  ctx: RunContext,
-): Promise<ProbeProcessResult> {
+async function executeProbe(planned: PlannedProbe, role: ProbeRole, ctx: ProbeContext): Promise<ProbeProcessResult> {
   const timeoutMs = planned.probe.timeoutMs ?? ctx.defaultTimeoutMs;
   const startedAt = Date.now();
   const result: ProbeProcessResult = planned.source
@@ -458,6 +608,7 @@ async function executeProbe(
         probeName: planned.probe.name,
         sandboxPath: ctx.sandbox,
         timeoutMs,
+        wrap: ctx.wrap,
       })
     : { outcome: 'engine-failed', reason: 'resolved probe has no isolated runner source' };
   ctx.spans.push({
@@ -501,7 +652,7 @@ function mutationVerdict(outcome: ProbeOutcome): ProbeVerdict {
   }
 }
 
-function allBrokenVerdicts(runs: ProbeRunPlan[]): Map<string, ProbeVerdict> {
+export function allBrokenVerdicts(runs: ProbeRunPlan[]): Map<string, ProbeVerdict> {
   const verdicts = new Map<string, ProbeVerdict>();
   for (const run of runs) {
     for (const planned of plannedProbesOf(run)) {
@@ -511,7 +662,7 @@ function allBrokenVerdicts(runs: ProbeRunPlan[]): Map<string, ProbeVerdict> {
   return verdicts;
 }
 
-function setupReason(error: ProbeSetupError): ProbeVerdictReason {
+export function setupReason(error: ProbeSetupError): ProbeVerdictReason {
   return { category: `setup_${error.phase}_failed`, message: error.message };
 }
 
