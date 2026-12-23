@@ -51,8 +51,10 @@ describe('--report', () => {
       for (let i = 0; i < 200 && !(await Bun.file(started).exists()); i++) {
         await Bun.sleep(100);
       }
+      const reached = await Bun.file(started).exists();
       killed.kill('SIGTERM');
 
+      expect(reached).toBe(true);
       expect(await killed.exited).toBe(143);
       expect(await reports()).toEqual([]);
     },
