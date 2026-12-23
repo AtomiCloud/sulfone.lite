@@ -110,7 +110,11 @@ const GIT_INDEX = '.git/index';
 const REPO = '.';
 /** File times lag the clock by up to one kernel tick. */
 const TICK_MS = 10;
-const GAP_MS = 2 * TICK_MS;
+/**
+ * Between the repo and the first feature, and between two features. Over a second: some tools
+ * compare whole seconds only, and must still see the order a real sequence has.
+ */
+const GAP_MS = 1_000 + 2 * TICK_MS;
 
 export async function readTreeState(root: string, attributesOf: AttributeReader): Promise<TreeState> {
   const state: TreeState = new Map();

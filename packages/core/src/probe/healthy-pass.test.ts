@@ -235,7 +235,8 @@ describe('healthy probes run in parallel, feature by feature', () => {
   test.each<[string, () => Feature, string]>([
     ['an old write time', () => ({ gate: 'touch -t 200001010000 x' }), 'test ! -e x || test x -nt a.txt'],
     ['a write time in the future', () => ({ gate: 'touch -t 209901010000 x' }), 'test ! -e x || test ! x -nt a.txt'],
-    ['an unchanged file written again', () => ({ gate: 'echo healthy > a.txt' }), 'test ! a.txt -nt b.txt'],
+    // The pause is for the reference: some shells compare whole seconds.
+    ['an unchanged file written again', () => ({ gate: 'sleep 1.1; echo healthy > a.txt' }), 'test ! a.txt -nt b.txt'],
     ['something only its first run leaves', () => once('touch bad', 'touch good'), 'test ! -e bad'],
     ['something only its later runs leave', () => once('touch good', 'touch bad'), 'test ! -e bad'],
     ['something only its first run leaves, with a pipe', () => once('touch bad && mkfifo p', 'true'), 'test ! -e bad'],
@@ -256,6 +257,18 @@ describe('healthy probes run in parallel, feature by feature', () => {
     },
     60_000,
   );
+
+  test('a tool that only sees whole seconds still sees which feature wrote first', async () => {
+    const run = await sweep({
+      a: { gate: 'touch x' },
+      b: { gate: 'touch y' },
+      c: {
+        gate: 'test ! -e x || test "$(stat -c %Y b.txt)" -ge "$(stat -c %Y x)" || test "$(stat -c %Y x)" -ge "$(stat -c %Y y)"',
+      },
+    });
+
+    expect(run.endSweep?.failures.map(failure => failure.feature)).toEqual(['local/tpl#c']);
+  }, 60_000);
 
   // Changing a group needs a second one to change to.
   const otherGroup = process.getgroups?.().find(group => group !== process.getgid?.());
