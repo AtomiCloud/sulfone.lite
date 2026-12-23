@@ -13,6 +13,7 @@ import {
   executeProbeMatrix,
   executeRun,
   featureLabel,
+  lostApplicability,
   resolveSetupTimeoutMs,
   setupReason,
   type ProbeExecutionOptions,
@@ -230,12 +231,19 @@ async function executeSplitMatrix(
       runIndex: sweepIndex,
       ran: skipped === undefined,
       ...(skipped === undefined ? {} : { skipped }),
-      failures: healthy.flatMap(({ feature, probe }) =>
-        finished
-          .map(run => run.reasons.get(probeKey(feature, probe.name)))
-          .filter(reason => reason?.category === 'baseline_failed')
-          .map(reason => ({ feature: featureLabel(feature), probe: probe.name, reason: reason?.message ?? '' })),
-      ),
+      failures: healthy.flatMap(({ feature, probe }) => {
+        const key = probeKey(feature, probe.name);
+        const neverApplied = seen.some(run => run.verdicts.get(key) === 'invalid');
+        return finished.flatMap(run => {
+          const reason = run.reasons.get(key);
+          const lost = run.verdicts.get(key) === 'invalid' && !neverApplied;
+          if (reason?.category !== 'baseline_failed' && !lost) {
+            return [];
+          }
+          const message = lost ? lostApplicability(reason?.message) : (reason?.message ?? '');
+          return [{ feature: featureLabel(feature), probe: probe.name, reason: message }];
+        });
+      }),
     });
 
     const redFeatures = unite(healthy, [...seen, ...finished], verdicts, reasons);
