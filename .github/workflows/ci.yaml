@@ -1,12 +1,6 @@
 name: CI
 on:
-  # One run per commit: branches run through their pull request (which also
-  # covers forks, whose commits never arrive as a push to this repository);
-  # main runs on push, which is what the Release workflow waits for; tags keep
-  # their run, as before.
   push:
-    branches: [main]
-    tags: ['**']
   pull_request:
 jobs:
   local-ci:
