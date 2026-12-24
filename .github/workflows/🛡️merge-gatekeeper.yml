@@ -5,6 +5,12 @@ on:
     branches:
       - main
 
+# It polls the other checks of the head commit for up to an hour. After a newer
+# push, the old poll watches a commit nobody merges, so stop it.
+concurrency:
+  group: merge-gatekeeper-${{ github.event.pull_request.number }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   merge-gatekeeper:
     runs-on: ubuntu-latest
