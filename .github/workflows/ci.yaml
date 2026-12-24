@@ -1,13 +1,15 @@
 name: CI
 on:
-  # One run per commit: branches run through their pull request (which also
-  # covers forks, whose commits never arrive as a push to this repository);
-  # main runs on push, which is what the Release workflow waits for; tags keep
-  # their run, as before.
   push:
-    branches: [main]
-    tags: ['**']
   pull_request:
+# A newer push to the same branch replaces the run still going: its result would
+# be thrown away. GitHub keeps only ONE waiting run per group, so main and tags
+# (every release run must happen) and manual runs get a group of their own per run and are never
+# replaced or cancelled.
+concurrency:
+  group: ci-${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type == 'branch' && github.ref != 'refs/heads/main' }}
+
 jobs:
   local-ci:
     name: Local CI
