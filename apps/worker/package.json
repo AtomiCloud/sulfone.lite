@@ -23,6 +23,6 @@
     "yaml": "2.8.2"
   },
   "devDependencies": {
-    "wrangler": "4.55.0"
+    "wrangler": "4.148.0"
   }
 }

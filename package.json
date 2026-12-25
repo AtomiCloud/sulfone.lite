@@ -60,14 +60,14 @@
   "dependencies": {
     "@atomicloud/cyan-sdk": "workspace:*",
     "eta": "^3.1.1",
-    "next": "15.5.7",
+    "next": "15.5.31",
     "react": "19.2.3",
     "react-dom": "19.2.3",
     "smob": "1.6.0",
     "yaml": "2.8.2"
   },
   "devDependencies": {
-    "@opennextjs/cloudflare": "1.20.1",
+    "@opennextjs/cloudflare": "1.20.13",
     "@playwright/test": "^1.61.1",
     "@semantic-release/changelog": "6.0.3",
     "@semantic-release/commit-analyzer": "12.0.0",
@@ -85,6 +85,6 @@
     "knip": "6.22.0",
     "semantic-release": "23.0.1",
     "typescript": "5.9.3",
-    "wrangler": "4.55.0"
+    "wrangler": "4.148.0"
   }
 }
